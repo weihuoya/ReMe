@@ -25,6 +25,7 @@ dependencies = [
     "httpx[socks]>=0.29.0",
     "mcp>=2.3.0,<3",
     "mistletoe>=1.6.0",
+    "numpy>=2.0",
     "pydantic>=2.14.4,<3",
     "pydantic-core",
     "pyyaml>=6.0.5",

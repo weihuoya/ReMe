@@ -1,0 +1,47 @@
+{
+  "prompts": [
+    {
+      "prompt": "看看kimi code 的代码，我想在kimi code web端添加ui显示reme的召回内容，看看有没有办法通过plugin实现，或者其他方法实现",
+      "expected_sessions": [
+        "session_c3a5c7f8-8a4d-4aad-895b-40083167c40a",
+        "session_f42241e2-2d7f-41ed-85bc-655d64f0a488"
+      ]
+    },
+    {
+      "prompt": "不要用debug，也不要修改kimi code，但是reme是我的fork，可以在reme侧提供简单修改支持。",
+      "expected_sessions": [
+        "session_c3a5c7f8-8a4d-4aad-895b-40083167c40a",
+        "session_f42241e2-2d7f-41ed-85bc-655d64f0a488",
+        "session_4bc84614-48ce-44c7-9686-8204728496e8"
+      ]
+    },
+    {
+      "prompt": "kimi code 是npm 安装的，如果可以简单修改，也可以接受，但需要方便后续版本更新维护",
+      "expected_sessions": [
+        "session_c3a5c7f8-8a4d-4aad-895b-40083167c40a",
+        "session_f42241e2-2d7f-41ed-85bc-655d64f0a488"
+      ]
+    },
+    {
+      "prompt": "现在web端应该出异常了，查一下哪里没对",
+      "expected_sessions": [
+        "session_c3a5c7f8-8a4d-4aad-895b-40083167c40a",
+        "session_f42241e2-2d7f-41ed-85bc-655d64f0a488"
+      ]
+    },
+    {
+      "prompt": "切换会话，会出现页面内容缺失、长会话没法加载历史对话",
+      "expected_sessions": [
+        "session_c3a5c7f8-8a4d-4aad-895b-40083167c40a",
+        "session_f42241e2-2d7f-41ed-85bc-655d64f0a488"
+      ]
+    },
+    {
+      "prompt": "代码有修改。现在web端有个新问题，第一次展开某个编辑修改内容，kimi code web 会重现刷新打开，后续展开就不会刷新",
+      "expected_sessions": [
+        "session_c3a5c7f8-8a4d-4aad-895b-40083167c40a",
+        "session_f42241e2-2d7f-41ed-85bc-655d64f0a488"
+      ]
+    }
+  ]
+}

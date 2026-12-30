@@ -9,6 +9,7 @@ backends:
   - components.connector.harness.codex
   - components.connector.harness.hermes
   - components.connector.harness.openclaw
+  - components.connector.harness.kimi
   - components.connector.screenshot
   - components.resource_store.harness.store
   - components.resource_store.snapshot

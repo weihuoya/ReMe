@@ -150,6 +150,9 @@ class BaseJsonlWatcher(BaseHarnessWatcher):
     def session_id(self, first, fallback):
         return first.get("sessionId") or fallback
 
+    def fallback_session_id(self, chunk):
+        return chunk.path.stem
+
     def open_reader(self):
         return self._reader_for(self.pattern)
 
@@ -307,7 +310,7 @@ class BaseJsonlWatcher(BaseHarnessWatcher):
                     header = next((line for line in BytesIO(data) if not line.isspace()), None)
                     if header is None:
                         continue
-                    session = self.session_id(decode_json(header), key or chunk.path.stem)
+                    session = self.session_id(decode_json(header), key or self.fallback_session_id(chunk))
                     if key is not None and session != key:
                         raise ValueError("JSONL session changed at an existing path")
                     key = session

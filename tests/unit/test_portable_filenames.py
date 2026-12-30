@@ -201,3 +201,33 @@ async def test_invalid_persisted_projects_fail_at_startup(make_app, tmp_path, al
     with pytest.raises(ValueError, match="filename|project name"):
         async with make_app("default"):
             pytest.fail("Loaded invalid project bindings")
+
+
+def test_reme_path_parse_and_parts_validation_preserve_edge_cases():
+    from reme.core.schema.file_path import RemePath
+    from reme.core.schema.file_system_error import FileSystemError
+
+    p1 = RemePath.parse("remefs://global/digest/%E5%8E%8B%E5%8A%9B.md")
+    p2 = RemePath.parse("remefs://global/digest/%E5%8E%8B%E5%8A%9B.md")
+    assert p1 == p2 and str(p1) == "remefs://global/digest/%E5%8E%8B%E5%8A%9B.md"
+    assert RemePath.parse("remefs://").parts == ()
+    assert RemePath.parse("remefs://project/a.md/").parts == ("project", "a.md")
+
+    for bad in (
+        "remefs:///abs.md",
+        "remefs://a//b.md",
+        "remefs://./a.md",
+        "remefs://../a.md",
+        "remefs://a%2Fb/c.md",
+        "remefs://a%00b/c.md",
+        "remefs://a\tb/c.md",
+        "remefs://a\x7fb/c.md",
+        "remefs://a?b.md",
+        "remefs://a#b.md",
+        "remefs://a%ZZ.md",
+        "remefs://~home/a.md",
+    ):
+        with pytest.raises(FileSystemError):
+            RemePath.parse(bad)
+        with pytest.raises(FileSystemError):
+            RemePath.parse(bad)

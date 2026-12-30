@@ -368,7 +368,7 @@ Rust 测试覆盖流协议、资源预算、BM25 评分与更新、监听器和�
 
 参见[小文件读取与搜索评测](https://reme.agentscope.io/zh/research/performance)。
 
-[引擎 CI](../.github/workflows/ci-rust.yml) 调用[共享构建流程](../.github/workflows/_build-engine.yml)验证 crate、源码包和各平台 wheel。[发布流程](../.github/workflows/release-engine.yml)核对 `engine-v<VERSION>` 标签与 [Cargo.toml](Cargo.toml) 中的版本。手动运行时可只构建或选择发布目标。发布需要 crates.io 令牌和 PyPI 可信发布者配置。引擎发布后，应用需要采用该版本时再更新[应用依赖](../pyproject.toml)。
+[引擎 CI](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/ci-rust.yml) 调用[共享构建流程](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/_build-engine.yml)验证 crate、源码包和各平台 wheel。[发布流程](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/release-engine.yml)核对 `engine-v<VERSION>` 标签与 [Cargo.toml](Cargo.toml) 中的版本。手动运行时可只构建或选择发布目标。发布需要 crates.io 令牌和 PyPI 可信发布者配置。引擎发布后，应用需要采用该版本时再更新[应用依赖](../pyproject.toml)。
 
 ## 源码入口
 

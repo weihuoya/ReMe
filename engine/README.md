@@ -368,7 +368,7 @@ Rust tests cover the stream protocol, budgets, BM25 scoring and updates, watcher
 
 See [small-file read and search benchmarks](https://reme.agentscope.io/en/research/performance).
 
-[Engine CI](../.github/workflows/ci-rust.yml) uses the [shared build](../.github/workflows/_build-engine.yml) to verify the crate, source distribution and wheels. The [release workflow](../.github/workflows/release-engine.yml) matches `engine-v<VERSION>` tags to [Cargo.toml](Cargo.toml). Manual runs can build only or select registries. Publishing uses the repository’s crates.io token and PyPI trusted publisher. Update the [application pin](../pyproject.toml) only after publishing the selected engine version.
+[Engine CI](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/ci-rust.yml) uses the [shared build](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/_build-engine.yml) to verify the crate, source distribution and wheels. The [release workflow](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/release-engine.yml) matches `engine-v<VERSION>` tags to [Cargo.toml](Cargo.toml). Manual runs can build only or select registries. Publishing uses the repository’s crates.io token and PyPI trusted publisher. Update the [application pin](../pyproject.toml) only after publishing the selected engine version.
 
 ## Source map
 

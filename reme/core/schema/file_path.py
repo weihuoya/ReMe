@@ -3,6 +3,7 @@
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import PureWindowsPath
 from typing import Annotated
 from urllib.parse import quote, unquote
@@ -12,6 +13,8 @@ from pydantic import BeforeValidator, PlainSerializer, WithJsonSchema
 from .file_system_error import FileSystemError
 
 BAD_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
+BAD_PART_CHARS = re.compile(r"[/\\\x00-\x1f\x7f]")
+BAD_URI_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 MAX_URI_BYTES = 4096
 MAX_FILENAME_BYTES = 255
 WORKSPACE_LOCK_FILE = ".reme.lock"
@@ -19,10 +22,7 @@ WORKSPACE_LOCK_FILE = ".reme.lock"
 
 def validate_parts(parts):
     if not isinstance(parts, tuple) or any(
-        not isinstance(part, str)
-        or not part
-        or part in (".", "..")
-        or any(char in "/\\" or ord(char) < 32 or ord(char) == 127 for char in part)
+        not isinstance(part, str) or not part or part in (".", "..") or BAD_PART_CHARS.search(part) is not None
         for part in parts
     ):
         raise FileSystemError("invalid_path", "invalid path component")
@@ -56,6 +56,7 @@ def portable_filename_key(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
 
 
+@lru_cache(maxsize=16384)
 def decode_part(raw):
     if BAD_ESCAPE.search(raw):
         raise FileSystemError("invalid_path", "invalid percent escape")
@@ -65,6 +66,29 @@ def decode_part(raw):
         raise FileSystemError("invalid_path", "path must be valid UTF-8") from exc
     validate_parts((value,))
     return value
+
+
+@lru_cache(maxsize=16384)
+def _format_uri(parts: tuple) -> str:
+    return "remefs://" + "/".join(quote(part, safe="-._~") for part in parts)
+
+
+@lru_cache(maxsize=16384)
+def _parse_uri(cls, raw: str) -> "RemePath":
+    try:
+        size = len(raw.encode("utf-8", errors="strict"))
+    except UnicodeError as exc:
+        raise FileSystemError("invalid_path", "path must be valid UTF-8") from exc
+    if size > MAX_URI_BYTES or BAD_URI_CHARS.search(raw) is not None:
+        raise FileSystemError("invalid_path", "invalid URI length or control character")
+    if any(char in raw for char in "\\?#"):
+        raise FileSystemError("invalid_path", "URI cannot contain backslashes, query or fragment")
+    tail = raw[9:]
+    if not tail:
+        return cls()
+    if tail.startswith("/"):
+        raise FileSystemError("invalid_path", "absolute paths are not allowed")
+    return cls(tuple(decode_part(part) for part in tail.removesuffix("/").split("/")))
 
 
 @dataclass(frozen=True, order=True)
@@ -111,23 +135,10 @@ class RemePath:
             return raw
         if not isinstance(raw, str) or not raw.startswith("remefs://"):
             raise FileSystemError("invalid_path", "expected remefs://<path>")
-        try:
-            size = len(raw.encode("utf-8", errors="strict"))
-        except UnicodeError as exc:
-            raise FileSystemError("invalid_path", "path must be valid UTF-8") from exc
-        if size > MAX_URI_BYTES or any(ord(char) < 32 or ord(char) == 127 for char in raw):
-            raise FileSystemError("invalid_path", "invalid URI length or control character")
-        if any(char in raw for char in "\\?#"):
-            raise FileSystemError("invalid_path", "URI cannot contain backslashes, query or fragment")
-        tail = raw[9:]
-        if not tail:
-            return cls()
-        if tail.startswith("/"):
-            raise FileSystemError("invalid_path", "absolute paths are not allowed")
-        return cls(tuple(decode_part(part) for part in tail.removesuffix("/").split("/")))
+        return _parse_uri(cls, raw)
 
     def __str__(self):
-        return "remefs://" + "/".join(quote(part, safe="-._~") for part in self.parts)
+        return _format_uri(self.parts)
 
     @property
     def name(self):

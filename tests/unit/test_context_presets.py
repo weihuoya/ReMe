@@ -25,6 +25,53 @@ def test_direct_task_keeps_the_configured_role_without_service_jobs():
     assert "read_inbox" in cfg.components["agent_wrapper"][wrapper].settings["job_tools"]
 
 
+def test_kimi_preset_exposes_exact_readonly_jobs():
+    plan = ReMe.plan({"config": "kimi"})
+    expected = sorted(
+        [
+            "version",
+            "help",
+            "health_check",
+            "list_frontmatter",
+            "search",
+            "list_tags",
+            "traverse",
+            "list_context",
+            "recall",
+        ]
+    )
+    explained = plan.explain()
+    assert sorted(explained["http"]) == expected
+    assert sorted(explained["mcp"]) == expected
+    assert explained["http"] == explained["mcp"]
+
+
+def test_kimi_recall_covers_global_and_session_notes():
+    plan = ReMe.plan({"config": "kimi"})
+    settings = plan.config.components["recall"]["default"].settings
+    assert settings["source_dirs"] == ["global_dir", "session_dir"]
+    assert float(settings["min_score"]) == 0.45
+
+
+def test_kimi_archive_is_readable_but_not_writable():
+    cfg = ReMe.plan({"config": "kimi"}).config
+    for name, backend in (("shell", "fs_shell_step"), ("list_frontmatter", "list_frontmatter_step")):
+        step = cfg.jobs[name].steps[0]
+        assert step["backend"] == backend
+        assert "remefs://archive" in step["settings"]["read_paths"]
+        assert "remefs://archive" not in step["settings"]["write_paths"]
+
+
+def test_kimi_content_quality_settings():
+    cfg = ReMe.plan({"config": "kimi"}).config
+    assert cfg.components["connector"]["local_kimi"].settings["max_message_chars"] == 4000
+    agents = cfg.components["context_agent"]
+    assert agents["auto_memory"].settings["inbox"] == {"min_items": 2, "max_wait_seconds": 300}
+    assert agents["auto_dream"].settings["inbox"] == {"min_items": 2, "max_wait_seconds": 900}
+    assert "reminder_outbox" not in agents["auto_dream"].settings["job_tools"]
+    assert cfg.schedules["refresh_recall"].interval_seconds == 60
+
+
 def test_local_deployment_selects_collectors_without_model_dependencies(tmp_path):
     path = collector_config(tmp_path)
     cfg = ReMe.plan({"config": path}).config

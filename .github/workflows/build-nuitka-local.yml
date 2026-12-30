@@ -1,0 +1,172 @@
+name: Build Nuitka local bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Rolling release tag to upload the tarball to'
+        required: false
+        default: 'reme-local-kimi'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-nuitka-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    env:
+      NUITKA_CACHE_DIR_ALL: ${{ github.workspace }}/.nuitka-cache
+      CCACHE_DIR: ${{ github.workspace }}/.nuitka-cache/ccache
+      CC: gcc-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          # Bundle Python 3.13 (standalone includes its own interpreter).
+          python-version: '3.13'
+
+      - name: Install system build tools (GCC 15.2)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y software-properties-common build-essential patchelf ccache
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get update -y
+          sudo apt-get install -y gcc-15
+          gcc-15 --version | head -1
+
+      - name: Install wheel and slim dependencies into build environment
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir /tmp/reme-wheels .
+          python -m pip install -r requirements-slim.txt
+          python -m pip install /tmp/reme-wheels/reme_ai-*.whl
+          python -m pip install --no-deps agentscope==2.0.13
+          python -m pip install nuitka==4.4.4
+
+      - name: Check source config before compiling
+        env:
+          REME_MCP_TOKEN: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+          LLM_API_KEY: 'dummy'
+          LLM_BASE_URL: 'http://127.0.0.1:9/v1'
+          LLM_MODEL_NAME: 'kimi-for-coding'
+        run: |
+          python -m reme config check config=kimi
+
+      - name: Work around Nuitka 4.4.4 mixed-binding OR-pattern compiler bug
+        run: |
+          python - <<'PY'
+          import importlib.util
+          from pathlib import Path
+
+          spec = importlib.util.find_spec("agentscope.agent._realtime._agent")
+          path = Path(spec.origin)
+          text = path.read_text(encoding="utf-8")
+          header = (
+              "            case (me.ResponseDoneEvent() as done) | me.ModelErrorEvent(\n"
+              "                response=me.ResponseDoneEvent() as done,\n"
+              "            ):\n"
+          )
+          assert text.count(header) == 1, "expected OR-pattern header not found exactly once"
+          head_start = text.index(header)
+          body_start = head_start + len(header)
+          body_end = text.index("\n            case ", body_start)
+          body = text[body_start:body_end]
+          replacement = (
+              "            case me.ResponseDoneEvent() as done:\n"
+              + body
+              + "\n            case me.ModelErrorEvent(\n"
+              + "                response=me.ResponseDoneEvent() as done,\n"
+              + "            ):\n"
+              + body
+          )
+          new_text = text[:head_start] + replacement + text[body_end:]
+          compile(new_text, str(path), "exec")
+          path.write_text(new_text, encoding="utf-8")
+          print("patched Nuitka OR-pattern workaround in", path)
+          PY
+
+      - name: Add linker branch-stub grouping for large ARM64 C builds
+        run: |
+          python - <<'PY'
+          import nuitka
+          from pathlib import Path
+
+          path = Path(nuitka.__file__).parent / "build" / "SconsCompilerSettings.py"
+          text = path.read_text(encoding="utf-8")
+          anchor = '        env.Append(CCFLAGS=["-fwrapv"])\n'
+          assert text.count(anchor) == 1, "anchor for -fwrapv not found exactly once"
+          text = text.replace(anchor, anchor + '        env.Append(LINKFLAGS=["-Wl,--stub-group-size=0x1000000"])\n')
+          compile(text, str(path), "exec")
+          path.write_text(text, encoding="utf-8")
+          print("injected branch-stub group size into", path)
+          PY
+
+      - name: Restore Nuitka / ccache cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .nuitka-cache
+          key: nuitka-ccache-${{ github.sha }}
+          restore-keys: |
+            nuitka-ccache-
+
+      - name: Compile standalone binary with Nuitka
+        run: |
+          set -euo pipefail
+          # Only distributions whose packages are actually imported/included by runtime code:
+          # entry-point discovery (reme-ai), agent SDK version log (agentscope), and reme-ai's Requires-Dist.
+          META_FLAGS=()
+          for d in agentscope PyYAML charset-normalizer fastapi fastmcp httpx mcp mistletoe numpy pydantic pydantic-core reme-ai reme-app reme-engine; do
+            META_FLAGS+=("--include-distribution-metadata=$d")
+          done
+          python -m nuitka \
+            --standalone \
+            --assume-yes-for-downloads \
+            --no-deployment-flag=self-execution \
+            --static-libpython=no \
+            --lto=no \
+            --jobs="$(nproc)" \
+            --output-dir=nuitka-out \
+            --output-filename=reme-server \
+            --include-package=reme \
+            --include-package=reme_app \
+            --include-package=reme_engine \
+            --include-package-data=reme \
+            --include-package-data=reme_app \
+            --include-module=reme_app.daemon.worker \
+            --include-module=reme_app.daemon.task_worker \
+            "${META_FLAGS[@]}" \
+            scripts/nuitka_entry.py
+          ls -la nuitka-out/nuitka_entry.dist/reme-server
+
+      - name: Save Nuitka / ccache cache immediately after compile
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .nuitka-cache
+          key: nuitka-ccache-${{ github.sha }}
+
+      - name: Package standalone directory
+        run: |
+          set -euo pipefail
+          mkdir -p pkg/reme-local-kimi
+          cp -a nuitka-out/nuitka_entry.dist/. pkg/reme-local-kimi/
+          tar -czf reme-local-kimi-linux-arm64.tar.gz -C pkg reme-local-kimi
+          ls -lh reme-local-kimi-linux-arm64.tar.gz
+
+      - name: Upload to rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.release_tag }}"
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+              --notes "Self-maintained local Kimi build of ReMe (Nuitka standalone aarch64). Branch: ${{ github.ref_name }}, commit: ${{ github.sha }}"
+          fi
+          gh release upload "$TAG" reme-local-kimi-linux-arm64.tar.gz --repo "$GITHUB_REPOSITORY" --clobber

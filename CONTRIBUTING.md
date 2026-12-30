@@ -20,11 +20,11 @@ pip install -e ".[core,dev]"
 pip check
 ```
 
-The root project builds `reme-ai`. The [framework](app/README.md) has its own version and [release workflow](.github/workflows/release-app.yml). Run it manually to check the package. Push a matching `app-vX.Y.Z` tag to publish it.
+The root project builds `reme-ai`. The [framework](app/README.md) has its own version and [release workflow](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/release-app.yml). Run it manually to check the package. Push a matching `app-vX.Y.Z` tag to publish it.
 
 ReMe, CI and Docker install the published `reme-app` version pinned in [pyproject.toml](pyproject.toml). Release framework changes before requiring them in ReMe. For framework work, use a separate environment and follow the [framework development guide](app/README.md#development).
 
-This installs the published `reme-engine` pinned in [pyproject.toml](pyproject.toml). Python development needs no local Rust build. For changes to the engine itself, follow the [Rust guide](engine/README.md) and [engine checks](.github/workflows/_build-engine.yml).
+This installs the published `reme-engine` pinned in [pyproject.toml](pyproject.toml). Python development needs no local Rust build. For changes to the engine itself, follow the [Rust guide](engine/README.md) and [engine checks](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/_build-engine.yml).
 
 ### Try a change without a model
 
@@ -78,7 +78,7 @@ Verify the test reproduces the issue before changing the code. After fixing it, 
 
 - Exercise input combinations where the behavior lives. For example, test malformed JSON in the decoder and keep representative recovery cases for each watcher. Repeat a scenario across storage backends only when storage affects the result.
 - When only persisted state changes, close the app and use `async with restart(app) as app` from [native_cases.py](tests/unit/native_cases.py). This creates fresh components from the same plan. Use a fresh configuration for changes to settings, environment or plugin discovery. Keep process restart tests in separate processes and isolate each test’s workspace.
-- Run the affected group before and after with `--durations=20`. Compare the group total as well as individual cases. Explain significant increases in the PR and avoid timing assertions that depend on runner speed. Keep [wheel checks](.github/workflows/ci-python.yml) focused on installed resources and public entry points.
+- Run the affected group before and after with `--durations=20`. Compare the group total as well as individual cases. Explain significant increases in the PR and avoid timing assertions that depend on runner speed. Keep [wheel checks](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/ci-python.yml) focused on installed resources and public entry points.
 
 ## Contribute a plugin
 
@@ -133,7 +133,7 @@ git diff --check
 ```
 
 For Shell changes, keep the [offline tests](tests/unit/test_shell_linux.py) fast on every platform. The
-[GNU/Linux workflow](.github/workflows/ci-shell.yml) runs the [live comparison](tests/linux/test_shell.py)
+[GNU/Linux workflow](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/ci-shell.yml) runs the [live comparison](tests/linux/test_shell.py)
 separately on Ubuntu 24.04 with Python 3.11. Install the reference tools listed in the workflow and run
 `python -m pytest tests/linux -q --tb=short`. Add one Bash script per line to [cases.txt](tests/linux/cases.txt).
 `@` stands for the test project. Each script runs in fresh Bash, Local and SQLite workspaces. Compare the

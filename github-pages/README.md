@@ -73,4 +73,4 @@ npm run preview
 
 Check both languages on desktop and mobile. Follow a sidebar link, search for the page title and compare **Copy Markdown** with the page’s `llms.txt`. [Guide checks](./scripts/check_guides.py) parse the examples in both languages. They check Python imports, plugin package lists, configuration and Job arguments without starting a model or executing the documented commands. The build verifies page coverage, tab order, links and anchors in both languages, images, source links and text exports.
 
-The [Pages workflow](../.github/workflows/deploy-docs.yml) publishes `dist/` to [reme.agentscope.io](https://reme.agentscope.io/) on matching changes to `main`. For a manual deployment from `gh-pages`, source links use the deployed commit so they keep working after the temporary branch is removed.
+The [Pages workflow](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/deploy-docs.yml) publishes `dist/` to [reme.agentscope.io](https://reme.agentscope.io/) on matching changes to `main`. For a manual deployment from `gh-pages`, source links use the deployed commit so they keep working after the temporary branch is removed.

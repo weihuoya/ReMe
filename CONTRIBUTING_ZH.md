@@ -20,11 +20,11 @@ pip install -e ".[core,dev]"
 pip check
 ```
 
-根项目构建 `reme-ai`。[应用框架](app/README_ZH.md)有自己的版本和[发布工作流](.github/workflows/release-app.yml)。手动运行只检查安装包，推送与版本一致的 `app-vX.Y.Z` 标签才会发布。
+根项目构建 `reme-ai`。[应用框架](app/README_ZH.md)有自己的版本和[发布工作流](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/release-app.yml)。手动运行只检查安装包，推送与版本一致的 `app-vX.Y.Z` 标签才会发布。
 
 ReMe、CI 和 Docker 均按 [pyproject.toml](pyproject.toml) 锁定的版本安装已发布的 `reme-app`。ReMe 需要新接口时，先发布框架。修改框架时，请在独立环境中按[框架开发指南](app/README_ZH.md#本地开发)测试。
 
-安装时会使用 [pyproject.toml](pyproject.toml) 指定的已发布版本 `reme-engine`，开发 Python 功能无需本地编译 Rust。修改引擎本身时，请参考 [Rust 开发指南](engine/README_ZH.md)和[引擎检查流程](.github/workflows/_build-engine.yml)。
+安装时会使用 [pyproject.toml](pyproject.toml) 指定的已发布版本 `reme-engine`，开发 Python 功能无需本地编译 Rust。修改引擎本身时，请参考 [Rust 开发指南](engine/README_ZH.md)和[引擎检查流程](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/_build-engine.yml)。
 
 ### 不接模型，先跑通一次读写
 
@@ -78,7 +78,7 @@ python -m pytest tests/unit/test_file_system.py::test_http_and_mcp_share_workspa
 
 - 在负责该行为的最小单元覆盖输入组合。例如，交给解码器测试各种损坏的 JSON，每种采集器保留有代表性的恢复场景。只有存储后端会影响结果时，才跨后端重复同一场景。
 - 如果只有持久化数据发生变化，关闭应用后，用 [native_cases.py](tests/unit/native_cases.py) 提供的 `async with restart(app) as app` 从同一份配置创建全新组件。涉及配置、环境变量或插件发现的变化时，重新加载配置。进程重启测试仍使用独立进程，每个测试使用独立工作区。
-- 改动前后都带上 `--durations=20` 跑受影响的测试组，同时比较单条用例和整组耗时。在 PR 中说明明显增长的原因，避免把依赖机器速度的耗时写进断言。[wheel 验证](.github/workflows/ci-python.yml)聚焦安装包资源和公共入口。
+- 改动前后都带上 `--durations=20` 跑受影响的测试组，同时比较单条用例和整组耗时。在 PR 中说明明显增长的原因，避免把依赖机器速度的耗时写进断言。[wheel 验证](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/ci-python.yml)聚焦安装包资源和公共入口。
 
 ## 贡献插件
 
@@ -132,7 +132,7 @@ pre-commit run --all-files
 git diff --check
 ```
 
-改动 Shell 时，各平台先跑[离线单测](tests/unit/test_shell_linux.py)。[GNU/Linux 工作流](.github/workflows/ci-shell.yml)会在 Ubuntu 24.04 和 Python 3.11 上单独跑[实时对照](tests/linux/test_shell.py)。
+改动 Shell 时，各平台先跑[离线单测](tests/unit/test_shell_linux.py)。[GNU/Linux 工作流](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/ci-shell.yml)会在 Ubuntu 24.04 和 Python 3.11 上单独跑[实时对照](tests/linux/test_shell.py)。
 本地复现时，按工作流安装命令行工具，再运行 `python -m pytest tests/linux -q --tb=short`。
 在 [cases.txt](tests/linux/cases.txt) 中每行加一条 Bash 脚本，用 `@` 表示测试项目。每条脚本都在全新的 Bash、Local 和 SQLite 工作区运行，比较退出码、标准输出、是否有标准错误，以及执行后的目录和文件内容。
 已知差异放在 `DIFFERENCES` 中，分别写明两边的预期结果。行为一致后，把脚本移回直接对照组。

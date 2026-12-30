@@ -1,6 +1,7 @@
 requires: []
 backends:
   - components.file_system.service
+  - components.recall
   - components.index.context.local
   - components.index.graph.local
   - components.index.keyword.bm25

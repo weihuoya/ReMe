@@ -92,6 +92,6 @@ runtime state and build output out of commits. Use isolated workspaces and mock 
   Exercise a stand-alone file workspace and the default memory agents separately. Install
   `./plugins/auto-finance` and run `python -m pytest plugins/auto-finance/tests -q` for the independent plugin.
 - Use the published engine pinned in `pyproject.toml`. For engine changes, follow the
-  [engine workflow](.github/workflows/_build-engine.yml) and the [Rust guide](engine/README.md).
+  [engine workflow](https://github.com/agentscope-ai/ReMe/blob/main/.github/workflows/_build-engine.yml) and the [Rust guide](engine/README.md).
   Run the native suite in `engine/tests/native` and test the matching wheel in `engine/tests/python` in isolation.
   Keep English and Chinese guides in sync. Follow the [site checks](github-pages/README.md#validate-and-publish).

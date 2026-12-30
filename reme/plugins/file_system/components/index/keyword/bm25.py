@@ -113,6 +113,9 @@ class BM25Index(BaseKeywordIndex):
             self._pending.clear()
             self.source_snapshot_valid = self._needs_rebuild = self._reload = False
 
+    def _decode_payloads(self, target, payloads):
+        return {bucket: self._decode(bucket, records, postings, target) for bucket, records, postings in payloads}
+
     def _decode(self, bucket, records, postings, target):
         if not isinstance(records, dict) or any(bucket_for(key) != bucket for key in records):
             raise InvalidSnapshot("invalid bucket membership")
@@ -169,9 +172,15 @@ class BM25Index(BaseKeywordIndex):
         groups = {}
         try:
             buckets = await self.snapshot.read_head()
+            payloads = []
             for bucket, pages in (buckets or {}).items():
                 records, postings = await self.snapshot.read_bucket(pages)
-                groups[bucket] = await asyncio.to_thread(self._decode, bucket, records, postings, target)
+                payloads.append((bucket, records, postings))
+                if len(payloads) >= 32:
+                    groups.update(await asyncio.to_thread(self._decode_payloads, target, payloads))
+                    payloads = []
+            if payloads:
+                groups.update(await asyncio.to_thread(self._decode_payloads, target, payloads))
             if self.snapshot.change_token != await self.snapshot.current_token():
                 return False
         except (ValueError, TypeError, RemeEngineError, FileSystemError) as exc:

@@ -1,0 +1,178 @@
+# Local Kimi Code deployment: slimmed AgentScope + Kimi memory pipeline, native wire.jsonl ingestion,
+# and optional NPU-backed vector recall for single-shot queries.
+extends: default_as
+plugins:
+  - context
+
+language: ${REME_LANGUAGE:-zh}
+
+service:
+  host: ${REME_HOST:-127.0.0.1}
+  port: 2333
+  token_env: REME_MCP_TOKEN
+
+components:
+  context_agent:
+    auto_project: null
+    auto_memory:
+      settings:
+        inbox:
+          min_items: 2
+          max_wait_seconds: 300
+    auto_dream:
+      settings:
+        inbox:
+          min_items: 2
+          max_wait_seconds: 900
+        job_tools:
+          - read_inbox
+          - shell
+          - view_image
+          - python
+          - apply_patch
+          - list_frontmatter
+          - list_tags
+          - update_frontmatter
+          - search
+          - traverse
+
+  resource_store:
+    harness:
+      settings:
+        sources: [kimi]
+    screenshots: null
+
+  recall:
+    default:
+      backend: recall
+      refs:
+        file_system: default
+      settings:
+        # Only index distilled notes by default; raw daily logs inflate initial NPU embedding time.
+        source_dirs:
+          - global_dir
+          - session_dir
+        min_score: ${REME_RECALL_MIN_SCORE:-0.45}
+        base_url: ${EMBEDDING_BASE_URL:-http://127.0.0.1:8082/v1}
+        api_key: ${EMBEDDING_API_KEY:-rocknpu-local}
+        model: ${EMBEDDING_MODEL:-qwen3}
+        query_instruction: |-
+          Instruct: Given a user question or task, retrieve relevant notes, commands and solutions.
+          Query:
+
+  connector:
+    local_kimi:
+      backend: kimi
+      refs:
+        store: harness
+        recipients:
+          - auto_memory
+          - auto_dream
+      settings:
+        root: ${REME_KIMI_SESSIONS:-~/.kimi-code/sessions}
+        start_at: end
+        max_message_chars: 4000
+    local_codex: null
+    local_claude: null
+    local_openclaw: null
+    local_hermes: null
+    screenshots: null
+
+jobs:
+  # Narrow external MCP/HTTP surface to read-only recall tools; internal memory agents still use the rest.
+  shell:
+    expose: false
+    steps:
+      - backend: fs_shell_step
+        settings:
+          read_paths:
+            - session_dir
+            - project_dir
+            - global_dir
+            - plugin_dir
+            - resource_dir
+            - remefs://archive
+          write_paths:
+            - session_dir
+            - project_dir
+            - global_dir
+            - plugin_dir
+            - resource_dir
+  list_frontmatter:
+    steps:
+      - backend: list_frontmatter_step
+        settings:
+          read_paths:
+            - session_dir
+            - project_dir
+            - global_dir
+            - plugin_dir
+            - resource_dir
+            - remefs://archive
+          write_paths: []
+  apply_patch:
+    expose: false
+  view_image:
+    expose: false
+  update_frontmatter:
+    expose: false
+  python:
+    enabled: false
+    expose: false
+  # Transfer jobs are excluded from MCP, but HTTP would still expose them without this.
+  upload:
+    expose: false
+  download:
+    expose: false
+
+  # Keep internal agent support jobs hidden from external callers.
+  manage_agent:
+    expose: false
+  reminder_inbox:
+    expose: false
+  reminder_outbox:
+    expose: false
+
+  recall:
+    expose: true
+    description: Semantic vector recall over curated notes. Returns distinct files ranked by cosine similarity.
+    description_zh: 语义向量召回整理后的笔记。按相似度排序返回互不重复的文件与匹配片段；query 留空时立即增量刷新索引。
+    steps:
+      - backend: recall_step
+        refs:
+          recall: default
+
+  run_auto_project: null
+  manage_project: null
+  watch_kimi:
+    steps:
+      - backend: collect_connector_step
+        refs:
+          connector: local_kimi
+    description: Collect Kimi Code session messages.
+    expose: false
+  watch_codex: null
+  watch_claude: null
+  watch_openclaw: null
+  watch_hermes: null
+  capture_screen: null
+  cleanup_screenshots: null
+
+schedules:
+  refresh_recall:
+    job: recall
+    params:
+      query: ""
+    interval_seconds: 60
+    on_start: true
+  record_project: null
+  watch_kimi:
+    job: watch_kimi
+    interval_seconds: 15
+    on_start: true
+  watch_codex: null
+  watch_claude: null
+  watch_openclaw: null
+  watch_hermes: null
+  capture_screen: null
+  cleanup_screenshots: null
