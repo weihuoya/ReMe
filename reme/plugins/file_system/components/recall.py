@@ -13,6 +13,7 @@ import zipfile
 from bisect import bisect_right
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 import httpx
 import numpy as np
@@ -173,6 +174,19 @@ def _normalize(matrix: np.ndarray) -> np.ndarray:
     return (matrix / norms).astype(np.float32)
 
 
+_TEXT_FILE = re.compile(r"texts-[0-9a-f]{64}\.bin")
+
+
+class _Chunk(NamedTuple):
+    uri: str
+    ls: int
+    le: int
+    h: str
+    eh: str
+    embedded: str | None
+    source: tuple[str, object]
+
+
 @register("recall")
 class RecallComponent(BaseComponent):
     component_type = "recall"
@@ -191,6 +205,8 @@ class RecallComponent(BaseComponent):
         self._file_meta: dict[str, dict] = {}
         self._dir: Path | None = None
         self._fingerprint = ""
+        self._text_file: str | None = None
+        self._text_offsets: np.ndarray | None = None
         self._save_lock = threading.Lock()
         self._save_version = 0
         self._exclude = tuple(re.compile(pattern) for pattern in self.settings.exclude_patterns)
@@ -237,11 +253,127 @@ class RecallComponent(BaseComponent):
             timeout=s.timeout_seconds,
         )
         self._load_cache()
+        self._cleanup_text_files()
 
     async def _close(self):
         if self._client is not None:
             await self._client.aclose()
             self._client = None
+
+    def _text_path(self, filename=None):
+        filename = self._text_file if filename is None else filename
+        if filename is None or self._dir is None:
+            return None
+        return self._dir / filename
+
+    def _texts_for(self, indexes):
+        texts = ["" for _ in indexes]
+        pending = []
+        for position, index in enumerate(indexes):
+            row = self._rows[int(index)]
+            text = row.get("text")
+            if isinstance(text, str):
+                texts[position] = text
+            else:
+                pending.append((position, int(index)))
+        if not pending:
+            return texts
+        path = self._text_path()
+        offsets = self._text_offsets
+        if path is None or offsets is None:
+            self.logger.warning("recall text cache is unavailable")
+            return texts
+        try:
+            with path.open("rb") as handle:
+                for position, index in pending:
+                    if index < 0 or index + 1 >= len(offsets):
+                        raise IndexError(index)
+                    start, end = int(offsets[index]), int(offsets[index + 1])
+                    handle.seek(start)
+                    raw = handle.read(end - start)
+                    if len(raw) != end - start:
+                        raise EOFError(index)
+                    texts[position] = raw.decode("utf-8")
+        except (OSError, ValueError, IndexError, EOFError) as exc:
+            self.logger.warning(f"recall text cache read failed: {type(exc).__name__}")
+        return texts
+
+    def _row_text(self, index):
+        return self._texts_for([index])[0]
+
+    def _row_source(self, index):
+        row = self._rows[index]
+        text = row.get("text")
+        if isinstance(text, str):
+            return ("new", text)
+        return ("old", index)
+
+    def _write_text_file(self, sources, base_file=None, base_offsets=None):
+        base_path = self._text_path(base_file)
+        base = None
+        fd, tmp_name = tempfile.mkstemp(dir=self._dir, prefix=".text-", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        offsets = [0]
+        digest = hashlib.sha256()
+        try:
+            try:
+                if base_path is not None:
+                    base = base_path.open("rb")
+                with os.fdopen(fd, "wb") as out:
+                    fd = -1
+                    for kind, value in sources:
+                        if kind == "old":
+                            if base is None or base_offsets is None:
+                                raise OSError("missing base text cache")
+                            index = int(value)
+                            start, end = int(base_offsets[index]), int(base_offsets[index + 1])
+                            base.seek(start)
+                            raw = base.read(end - start)
+                            if len(raw) != end - start:
+                                raise OSError("truncated base text cache")
+                        elif kind == "new":
+                            raw = str(value).encode("utf-8")
+                        else:
+                            raise ValueError("invalid recall text source")
+                        out.write(raw)
+                        digest.update(raw)
+                        offsets.append(offsets[-1] + len(raw))
+                    out.flush()
+                    os.fsync(out.fileno())
+                name = f"texts-{digest.hexdigest()}.bin"
+                with self._save_lock:
+                    os.replace(tmp_path, self._dir / name)
+            finally:
+                if base is not None:
+                    base.close()
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
+        return name, np.asarray(offsets, dtype=np.int64)
+
+    def _cleanup_text_files(self):
+        if self._dir is None:
+            return
+        keep = {self._text_file}
+        try:
+            with np.load(self._dir / "index.npz", allow_pickle=False) as data:
+                meta = json.loads(data["meta"].tobytes().decode("utf-8"))
+            if isinstance(meta, dict) and isinstance(meta.get("texts"), dict):
+                persisted = meta["texts"].get("file")
+                if isinstance(persisted, str) and _TEXT_FILE.fullmatch(persisted):
+                    keep.add(persisted)
+        except (OSError, ValueError, KeyError, TypeError, UnicodeDecodeError, zipfile.BadZipFile):
+            pass
+        try:
+            for path in self._dir.iterdir():
+                if path.is_file() and _TEXT_FILE.fullmatch(path.name) and path.name not in keep:
+                    path.unlink(missing_ok=True)
+        except OSError as exc:
+            self.logger.warning(f"recall text cache cleanup failed: {type(exc).__name__}")
 
     def _load_cache(self):
         cache_path = self._dir / "index.npz"
@@ -255,7 +387,6 @@ class RecallComponent(BaseComponent):
             if not isinstance(rows, list) or not all(
                 isinstance(row, dict)
                 and isinstance(row.get("path"), str)
-                and isinstance(row.get("text"), str)
                 and isinstance(row.get("h"), str)
                 and isinstance(row.get("eh"), str)
                 and len(row["eh"]) == 64
@@ -268,10 +399,55 @@ class RecallComponent(BaseComponent):
                 return
             if matrix.ndim != 2 or matrix.shape[0] != len(rows):
                 return
-            if not all(row["h"] == _digest(row["text"]) for row in rows):
-                return
+            text_file = None
+            text_offsets = None
+            compact_rows = rows
+            texts_meta = meta.get("texts")
+            if texts_meta is None:
+                if not all(isinstance(row.get("text"), str) and row["h"] == _digest(row["text"]) for row in rows):
+                    return
+                if rows:
+                    sources = [("new", row["text"]) for row in rows]
+                    try:
+                        text_file, text_offsets = self._write_text_file(sources)
+                    except (OSError, ValueError) as exc:
+                        self.logger.warning(f"recall text cache migration deferred: {type(exc).__name__}")
+                    else:
+                        compact_rows = [
+                            {"path": row["path"], "ls": row["ls"], "le": row["le"], "h": row["h"], "eh": row["eh"]}
+                            for row in rows
+                        ]
+            else:
+                if not isinstance(texts_meta, dict):
+                    return
+                text_file = texts_meta.get("file")
+                raw_offsets = texts_meta.get("offsets")
+                if not isinstance(text_file, str) or not _TEXT_FILE.fullmatch(text_file):
+                    return
+                if not isinstance(raw_offsets, list) or len(raw_offsets) != len(rows) + 1:
+                    return
+                if not all(type(value) is int and value >= 0 for value in raw_offsets):
+                    return
+                if any(end < start for start, end in zip(raw_offsets, raw_offsets[1:])):
+                    return
+                path = self._dir / text_file
+                if path.stat().st_size != raw_offsets[-1]:
+                    return
+                try:
+                    with path.open("rb") as handle:
+                        for row, start, end in zip(rows, raw_offsets, raw_offsets[1:]):
+                            handle.seek(start)
+                            raw = handle.read(end - start)
+                            if len(raw) != end - start:
+                                return
+                            text = raw.decode("utf-8")
+                            if row["h"] != _digest(text):
+                                return
+                except (OSError, UnicodeDecodeError):
+                    return
+                text_offsets = np.asarray(raw_offsets, dtype=np.int64)
             row_counts: dict[str, int] = {}
-            for row in rows:
+            for row in compact_rows:
                 row_counts[row["path"]] = row_counts.get(row["path"], 0) + 1
             files_meta = meta.get("files")
             clean_meta = {}
@@ -287,9 +463,18 @@ class RecallComponent(BaseComponent):
                         token = entry.get("token")
                         if token is None or isinstance(token, str):
                             clean_meta[uri] = {"token": token, "size": entry["size"], "chunks": entry["chunks"]}
-            self._rows = rows
+            self._rows = compact_rows
             self._matrix = np.asarray(matrix, dtype=np.float32)
             self._file_meta = clean_meta
+            if text_offsets is None and compact_rows:
+                text_file = None
+            self._text_file = text_file
+            self._text_offsets = text_offsets
+            if texts_meta is None and compact_rows is not rows:
+                try:
+                    self._save_cache()
+                except (OSError, ValueError) as exc:
+                    self.logger.warning(f"recall compact cache migration skipped: {type(exc).__name__}")
         except (
             OSError,
             ValueError,
@@ -302,17 +487,41 @@ class RecallComponent(BaseComponent):
         ):
             return
 
-    def _save_cache(self, rows=None, matrix=None, file_meta=None, version=None):
+    def _save_cache(self, rows=None, matrix=None, file_meta=None, version=None, text_sources=None, base_text=None):
         rows = self._rows if rows is None else rows
         matrix = self._matrix if matrix is None else matrix
         file_meta = self._file_meta if file_meta is None else file_meta
         version = self._save_version if version is None else version
         cache_path = self._dir / "index.npz"
-        payload = json.dumps(
-            {"fingerprint": self._fingerprint, "rows": rows, "files": file_meta}, ensure_ascii=False
-        ).encode("utf-8")
+        legacy = any("text" in row for row in rows)
+        text_file = None
+        text_offsets = None
+        if legacy:
+            payload = json.dumps(
+                {"fingerprint": self._fingerprint, "rows": rows, "files": file_meta}, ensure_ascii=False
+            ).encode("utf-8")
+        else:
+            if text_sources is not None:
+                base_file, base_offsets = base_text if base_text is not None else (None, None)
+                text_file, text_offsets = self._write_text_file(text_sources, base_file, base_offsets)
+            else:
+                text_file, text_offsets = self._text_file, self._text_offsets
+                if text_file is None or text_offsets is None or len(text_offsets) != len(rows) + 1:
+                    if rows:
+                        raise ValueError("recall text cache is unavailable")
+                    text_file, text_offsets = self._write_text_file([])
+            payload = json.dumps(
+                {
+                    "fingerprint": self._fingerprint,
+                    "rows": rows,
+                    "files": file_meta,
+                    "texts": {"file": text_file, "offsets": [int(value) for value in text_offsets]},
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(dir=self._dir, prefix=".index-", suffix=".tmp")
         tmp_path = Path(tmp_name)
+        installed = False
         try:
             with os.fdopen(fd, "wb") as handle:
                 np.savez(handle, vectors=matrix, meta=np.frombuffer(payload, dtype=np.uint8))
@@ -321,11 +530,15 @@ class RecallComponent(BaseComponent):
             with self._save_lock:
                 if version == self._save_version:
                     os.replace(tmp_path, cache_path)
+                    installed = True
         finally:
             try:
                 tmp_path.unlink()
             except FileNotFoundError:
                 pass
+        if not legacy and installed:
+            return text_file, text_offsets
+        return None
 
     async def _embed_batch(self, batch: list[str]) -> np.ndarray:
         retries = self.settings.embed_max_retries
@@ -412,7 +625,7 @@ class RecallComponent(BaseComponent):
 
     async def _scan_chunks(
         self,
-    ) -> tuple[list[tuple[str, int, int, str, str, str, str | None]], set[str], dict[str, dict]]:
+    ) -> tuple[list[_Chunk], set[str], dict[str, dict]]:
         roots = [self.file_system.workspace_dirs.workspace_path(d) for d in self.settings.source_dirs]
         scope = CallScope(read_paths=list(roots))
         by_uri: dict[str, tuple[str, object, int, str | None]] = {}
@@ -443,11 +656,11 @@ class RecallComponent(BaseComponent):
             raise FlowError("limit_exceeded", f"recall source exceeds max_files ({self.settings.max_files})")
 
         all_tokens = {uri: {"token": token, "size": size} for uri, _path, size, token in candidates}
-        old_by_uri: dict[str, list[tuple[int, int, str, str, str]]] = {}
-        for row in self._rows:
-            old_by_uri.setdefault(row["path"], []).append((row["ls"], row["le"], row["text"], row["h"], row["eh"]))
+        old_by_uri: dict[str, list[tuple[int, int, str, str, int]]] = {}
+        for index, row in enumerate(self._rows):
+            old_by_uri.setdefault(row["path"], []).append((row["ls"], row["le"], row["h"], row["eh"], index))
 
-        items: list[tuple[str, int, int, str, str, str, str | None]] = []
+        items: list[_Chunk] = []
         to_read: list[tuple[str, object, int]] = []
         for uri, path, size, token in candidates:
             cached = self._file_meta.get(uri)
@@ -459,8 +672,8 @@ class RecallComponent(BaseComponent):
                 and cached.get("size") == size
                 and cached.get("chunks") == len(old_rows)
             ):
-                for ls, le, body, h, eh in old_by_uri.get(uri, []):
-                    items.append((uri, ls, le, body, h, eh, None))
+                for ls, le, h, eh, old_index in old_rows:
+                    items.append(_Chunk(uri, ls, le, h, eh, None, self._row_source(old_index)))
             else:
                 to_read.append((uri, path, size))
 
@@ -497,44 +710,53 @@ class RecallComponent(BaseComponent):
                     prefix = _embedding_prefix(text, uri)
                     for ls, le, body in _chunk_text(text, self.settings.chunk_chars, self.settings.chunk_overlap):
                         embedded = prefix + body
-                        items.append((uri, ls, le, body, _digest(body), _digest(embedded), embedded))
-        items.sort(key=lambda item: (item[0], item[1]))
+                        items.append(_Chunk(uri, ls, le, _digest(body), _digest(embedded), embedded, ("new", body)))
+        items.sort(key=lambda item: (item.uri, item.ls))
         return items, failed_uris, all_tokens
 
-    def _state_signature(self) -> tuple:
-        rows_sig = tuple((r["path"], r["ls"], r["le"], r["h"], r["eh"]) for r in self._rows)
-        meta_sig = tuple(
-            sorted((k, v.get("token"), v.get("size"), v.get("chunks")) for k, v in self._file_meta.items())
-        )
+    def _state_signature(self, rows=None, file_meta=None) -> tuple:
+        rows = self._rows if rows is None else rows
+        file_meta = self._file_meta if file_meta is None else file_meta
+        rows_sig = tuple((r["path"], r["ls"], r["le"], r["h"], r["eh"]) for r in rows)
+        meta_sig = tuple(sorted((k, v.get("token"), v.get("size"), v.get("chunks")) for k, v in file_meta.items()))
         return rows_sig, meta_sig
 
     def _assemble(self, desired_h):
         rows = []
         vectors = []
-        for uri, ls, le, body, h, eh, _embedded in desired_h:
-            vec = self._vec_map.get(eh)
+        sources = []
+        for item in desired_h:
+            vec = self._vec_map.get(item.eh)
             if vec is not None:
-                rows.append({"path": uri, "ls": ls, "le": le, "h": h, "eh": eh, "text": body})
+                rows.append({"path": item.uri, "ls": item.ls, "le": item.le, "h": item.h, "eh": item.eh})
                 vectors.append(vec)
-        return rows, np.vstack(vectors) if vectors else np.zeros((0, 1), dtype=np.float32)
+                sources.append(item.source)
+        return rows, (np.vstack(vectors) if vectors else np.zeros((0, 1), dtype=np.float32)), sources
 
-    def _sync_file_meta(self, all_tokens, desired_h, failed_uris):
+    def _sync_file_meta(self, all_tokens, desired_h, failed_uris, available_eh):
         uri_hashes: dict[str, set] = {}
         uri_counts: dict[str, int] = {}
-        for uri, _ls, _le, _body, _h, eh, _embedded in desired_h:
-            uri_hashes.setdefault(uri, set()).add(eh)
-            uri_counts[uri] = uri_counts.get(uri, 0) + 1
+        for item in desired_h:
+            uri_hashes.setdefault(item.uri, set()).add(item.eh)
+            uri_counts[item.uri] = uri_counts.get(item.uri, 0) + 1
         meta = {}
         for uri, entry in all_tokens.items():
             if uri in failed_uris:
                 continue
-            if all(h in self._vec_map for h in uri_hashes.get(uri, ())):
+            if all(eh in available_eh for eh in uri_hashes.get(uri, ())):
                 meta[uri] = {**entry, "chunks": uri_counts.get(uri, 0)}
-        self._file_meta = meta
+        return meta
 
     async def refresh(self) -> int:
         async with self._lock:
-            snapshot = (self._rows, self._matrix, self._file_meta, self._vec_map)
+            snapshot = (
+                self._rows,
+                self._matrix,
+                self._file_meta,
+                self._vec_map,
+                self._text_file,
+                self._text_offsets,
+            )
             started = time.monotonic()
             self._refreshing = True
             self._refresh_done = 0
@@ -547,10 +769,18 @@ class RecallComponent(BaseComponent):
                 return count
             except BaseException as exc:
                 self._last_error = f"{type(exc).__name__}: {exc}"[:300]
-                self._rows, self._matrix, self._file_meta, self._vec_map = snapshot
+                (
+                    self._rows,
+                    self._matrix,
+                    self._file_meta,
+                    self._vec_map,
+                    self._text_file,
+                    self._text_offsets,
+                ) = snapshot
                 raise
             finally:
                 self._refreshing = False
+                self._cleanup_text_files()
 
     def status(self) -> dict:
         cache_updated_at = None
@@ -583,49 +813,58 @@ class RecallComponent(BaseComponent):
         }
 
     async def _refresh_locked(self) -> int:
+        base_text = (self._text_file, self._text_offsets)
         desired, failed_uris, all_tokens = await self._scan_chunks()
         if failed_uris and self._rows:
-            present = {item[0] for item in desired}
+            present = {item.uri for item in desired}
             keep = [
-                (r["path"], r["ls"], r["le"], r["text"], r["h"], r["eh"], None)
-                for r in self._rows
+                _Chunk(r["path"], r["ls"], r["le"], r["h"], r["eh"], None, self._row_source(index))
+                for index, r in enumerate(self._rows)
                 if r["path"] in failed_uris and r["path"] not in present
             ]
             if keep:
-                desired = sorted(desired + keep, key=lambda item: (item[0], item[1]))
+                desired = sorted(desired + keep, key=lambda item: (item.uri, item.ls))
+
+        existing_eh = {row["eh"] for row in self._rows}
+        pending = []
+        seen_pending = set()
+        for item in desired:
+            if item.eh not in existing_eh and item.eh not in seen_pending:
+                seen_pending.add(item.eh)
+                if item.embedded is not None:
+                    text = item.embedded
+                elif item.source[0] == "new":
+                    text = str(item.source[1])
+                else:
+                    text = self._row_text(int(item.source[1]))
+                pending.append((item.eh, text))
+
+        unchanged_rows = len(desired) == len(self._rows) and all(
+            row["path"] == item.uri
+            and row["ls"] == item.ls
+            and row["le"] == item.le
+            and row["h"] == item.h
+            and row["eh"] == item.eh
+            for row, item in zip(self._rows, desired)
+        )
+        self._refresh_total = len(desired)
+        if not pending and unchanged_rows:
+            old_meta = self._file_meta
+            meta = self._sync_file_meta(all_tokens, desired, failed_uris, existing_eh)
+            self._refresh_done = self._refresh_total
+            self._file_meta = meta
+            if meta != old_meta:
+                self._save_version += 1
+                saved = await asyncio.to_thread(self._save_cache, self._rows, self._matrix, meta, self._save_version)
+                if saved is not None:
+                    self._text_file, self._text_offsets = saved
+            self._vec_map = {}
+            return len(self._rows)
 
         self._vec_map = {}
         for idx, row in enumerate(self._rows):
             self._vec_map.setdefault(row["eh"], self._matrix[idx])
-
-        desired_h = desired
-        pending = []
-        seen_pending = set()
-        for _uri, _ls, _le, body, _h, eh, embedded in desired_h:
-            if eh not in self._vec_map and eh not in seen_pending:
-                seen_pending.add(eh)
-                pending.append((eh, embedded or body))
-
-        unchanged_rows = len(desired_h) == len(self._rows) and all(
-            row["path"] == item[0]
-            and row["ls"] == item[1]
-            and row["le"] == item[2]
-            and row["h"] == item[4]
-            and row["eh"] == item[5]
-            for row, item in zip(self._rows, desired_h)
-        )
-        self._refresh_total = len(desired_h)
-        if not pending and unchanged_rows:
-            old_meta = self._file_meta
-            self._sync_file_meta(all_tokens, desired_h, failed_uris)
-            self._refresh_done = self._refresh_total
-            if self._file_meta != old_meta:
-                self._save_version += 1
-                await asyncio.to_thread(self._save_cache, self._rows, self._matrix, self._file_meta, self._save_version)
-            self._vec_map = {}
-            return len(self._rows)
-
-        self._refresh_done = sum(1 for item in desired_h if item[5] in self._vec_map)
+        self._refresh_done = sum(1 for item in desired if item.eh in self._vec_map)
         last_saved_sig = self._state_signature()
         group_size = self.settings.embed_group_size
         for start in range(0, len(pending), group_size):
@@ -635,20 +874,38 @@ class RecallComponent(BaseComponent):
                 if self._matrix.shape[0] > 0 and vec.shape[0] != self._matrix.shape[1]:
                     raise FlowError("embedding_dim_mismatch", "new embedding dimension differs from cached index")
                 self._vec_map[h] = vec
-            self._rows, self._matrix = self._assemble(desired_h)
-            self._sync_file_meta(all_tokens, desired_h, failed_uris)
-            self._refresh_done = sum(1 for item in desired_h if item[5] in self._vec_map)
-            sig = self._state_signature()
+            rows, matrix, text_sources = self._assemble(desired)
+            meta = self._sync_file_meta(all_tokens, desired, failed_uris, self._vec_map)
+            self._refresh_done = sum(1 for item in desired if item.eh in self._vec_map)
+            sig = self._state_signature(rows, meta)
+            saved = None
             if sig != last_saved_sig:
                 self._save_version += 1
-                await asyncio.to_thread(self._save_cache, self._rows, self._matrix, self._file_meta, self._save_version)
+                saved = await asyncio.to_thread(
+                    self._save_cache, rows, matrix, meta, self._save_version, text_sources, base_text
+                )
+                if saved is None:
+                    raise FileSystemError("file_conflict", "recall cache save was superseded")
                 last_saved_sig = sig
+            self._rows, self._matrix, self._file_meta = rows, matrix, meta
+            if saved is not None:
+                self._text_file, self._text_offsets = saved
 
-        self._rows, self._matrix = self._assemble(desired_h)
-        self._sync_file_meta(all_tokens, desired_h, failed_uris)
-        self._refresh_done = sum(1 for item in desired_h if item[5] in self._vec_map)
-        if self._state_signature() != last_saved_sig:
-            await asyncio.to_thread(self._save_cache)
+        rows, matrix, text_sources = self._assemble(desired)
+        meta = self._sync_file_meta(all_tokens, desired, failed_uris, self._vec_map)
+        self._refresh_done = sum(1 for item in desired if item.eh in self._vec_map)
+        sig = self._state_signature(rows, meta)
+        saved = None
+        if sig != last_saved_sig:
+            self._save_version += 1
+            saved = await asyncio.to_thread(
+                self._save_cache, rows, matrix, meta, self._save_version, text_sources, base_text
+            )
+            if saved is None:
+                raise FileSystemError("file_conflict", "recall cache save was superseded")
+        self._rows, self._matrix, self._file_meta = rows, matrix, meta
+        if saved is not None:
+            self._text_file, self._text_offsets = saved
         self._vec_map = {}
         return len(self._rows)
 
@@ -694,29 +951,36 @@ class RecallComponent(BaseComponent):
             )
             scores = np.where(mask, scores, -np.inf)
         order = np.argsort(-scores)
-        chosen = []
+        selected = []
         seen_files = set()
-        results = []
         for idx in order:
-            score = float(scores[int(idx)])
+            idx = int(idx)
+            score = float(scores[idx])
             if score < self.settings.min_score:
                 break
-            row = self._rows[int(idx)]
+            row = self._rows[idx]
             if row["path"] in seen_files:
                 continue
             seen_files.add(row["path"])
+            selected.append((idx, row, score))
+            if len(selected) >= limit:
+                break
+        if not selected:
+            return "", []
+        snippets = self._texts_for([item[0] for item in selected])
+        chosen = []
+        results = []
+        for (idx, row, score), text in zip(selected, snippets):
             results.append(
                 {
                     "path": row["path"],
                     "score": round(score, 4),
                     "line_start": row["ls"],
                     "line_end": row["le"],
-                    "snippet": row["text"],
+                    "snippet": text,
                 }
             )
-            chosen.append(f"{row['path']}\n[lines {row['ls']}-{row['le']}, score={score:.3f}]\n{row['text']}")
-            if len(chosen) >= limit:
-                break
+            chosen.append(f"{row['path']}\n[lines {row['ls']}-{row['le']}, score={score:.3f}]\n{text}")
         return "\n\n".join(chosen), results
 
 

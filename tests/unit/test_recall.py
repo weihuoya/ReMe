@@ -343,6 +343,37 @@ async def test_recall_cache_instance_isolation_and_legacy_migration(tmp_path, mo
         assert (comp._dir / "index.npz").exists()
 
 
+async def test_recall_legacy_cache_migrates_text_to_sidecar(tmp_path, monkeypatch):
+    (tmp_path / "project/digest").mkdir(parents=True)
+    (tmp_path / "project/digest/alpha.md").write_text("# Alpha\n\nalpha 侧车文本迁移。\n", encoding="utf-8")
+    _patch_hash_embed(monkeypatch, [])
+
+    async with _make_app(tmp_path) as app:
+        assert (await app.call("recall", query="")).success
+        comp = await app.component("recall", "default")
+        texts = [comp._row_text(index) for index in range(len(comp._rows))]
+        with np.load(comp._dir / "index.npz", allow_pickle=False) as data:
+            vectors = data["vectors"]
+            meta = json.loads(data["meta"].tobytes().decode("utf-8"))
+        meta["rows"] = [dict(row, text=text) for row, text in zip(comp._rows, texts)]
+        meta.pop("texts", None)
+        np.savez(
+            comp._dir / "index.npz", vectors=vectors, meta=np.frombuffer(json.dumps(meta).encode(), dtype=np.uint8)
+        )
+
+    async with _make_app(tmp_path) as app:
+        comp = await app.component("recall", "default")
+        assert comp._rows and all("text" not in row for row in comp._rows)
+        assert comp._text_file and (comp._dir / comp._text_file).is_file()
+        assert [comp._row_text(index) for index in range(len(comp._rows))] == texts
+        with np.load(comp._dir / "index.npz", allow_pickle=False) as data:
+            migrated = json.loads(data["meta"].tobytes().decode("utf-8"))
+        assert all("text" not in row for row in migrated["rows"])
+        assert migrated["texts"]["file"] == comp._text_file
+        result = await app.call("recall", query="侧车文本迁移", limit=1, refresh=False)
+        assert result.success and "侧车文本迁移" in result.metadata["results"][0]["snippet"]
+
+
 async def test_recall_malformed_cache_and_embedding_payload_rejected(tmp_path, monkeypatch):
     (tmp_path / "project/digest").mkdir(parents=True)
     (tmp_path / "project/digest/alpha.md").write_text("# Alpha\n\nalpha 异常输入。\n", encoding="utf-8")
@@ -438,7 +469,7 @@ async def test_recall_change_token_skips_unchanged_files_and_persists(tmp_path, 
         await comp.refresh()
         assert len(read_uris) == 1 and "alpha.md" in read_uris[0]
         assert sum(len(b) for b in calls) == 1
-        texts = " ".join(r["text"] for r in comp._rows)
+        texts = " ".join(comp._row_text(index) for index in range(len(comp._rows)))
         assert "第二版内容" in texts and "beta 稳定内容" in texts
 
         # Delete alpha: its rows and file metadata disappear without touching beta.
@@ -659,7 +690,7 @@ async def test_recall_refresh_mid_failure_rolls_back_memory(tmp_path, monkeypatc
     async with _make_app(tmp_path) as app:
         comp = await app.component("recall", "default")
         await comp.refresh()
-        old_texts = [r["text"] for r in comp._rows]
+        old_texts = [comp._row_text(index) for index in range(len(comp._rows))]
         old_count = len(comp._rows)
 
         # Long enough file to produce multiple chunks across groups of size 1.
@@ -680,9 +711,11 @@ async def test_recall_refresh_mid_failure_rolls_back_memory(tmp_path, monkeypatc
         with pytest.raises(FlowError):
             await comp.refresh()
 
-        assert comp._rows and [r["text"] for r in comp._rows] == old_texts
+        assert comp._rows and [comp._row_text(index) for index in range(len(comp._rows))] == old_texts
         assert len(comp._rows) == old_count
-        assert all("新增正文段落" not in r["text"] for r in comp._rows), "partial index leaked after failed refresh"
+        assert all(
+            "新增正文段落" not in comp._row_text(index) for index in range(len(comp._rows))
+        ), "partial index leaked after failed refresh"
 
         # embedding_dim_mismatch is not degraded silently in search(refresh=True).
         async def dim_mismatch_refresh():
@@ -691,6 +724,61 @@ async def test_recall_refresh_mid_failure_rolls_back_memory(tmp_path, monkeypatc
         monkeypatch.setattr(comp, "refresh", dim_mismatch_refresh)
         with pytest.raises(FlowError):
             await comp.search("alpha", 2, True)
+
+
+async def test_recall_failed_refresh_keeps_disk_checkpoint_sidecar(tmp_path, monkeypatch):
+    (tmp_path / "project/digest").mkdir(parents=True)
+    alpha = tmp_path / "project/digest/alpha.md"
+    alpha.write_text("# Alpha\n\nalpha 初始旧文本。\n", encoding="utf-8")
+    calls = []
+    _patch_hash_embed(monkeypatch, calls)
+
+    async with _make_app(tmp_path) as app:
+        comp = await app.component("recall", "default")
+        await comp.refresh()
+        old_texts = [comp._row_text(index) for index in range(len(comp._rows))]
+        old_sidecar = comp._text_file
+
+    long_body = "\n\n".join(f"## 段{i}\n\ncheckpoint 正文{i} " + ("字" * 220) for i in range(6)) + "\n"
+    alpha.write_text("# Alpha\n\n" + long_body, encoding="utf-8")
+
+    async with _make_app(tmp_path) as app:
+        comp = await app.component("recall", "default")
+        comp.settings = comp.settings.model_copy(update={"embed_group_size": 1, "batch_size": 1})
+        original_embed = comp._embed
+        group_calls = {"n": 0}
+
+        async def fail_second_group(texts):
+            group_calls["n"] += 1
+            if group_calls["n"] >= 2:
+                raise FlowError("embedding_unavailable", "simulated outage after checkpoint")
+            return await original_embed(texts)
+
+        monkeypatch.setattr(comp, "_embed", fail_second_group)
+        with pytest.raises(FlowError):
+            await comp.refresh()
+
+        assert [comp._row_text(index) for index in range(len(comp._rows))] == old_texts
+        with np.load(comp._dir / "index.npz", allow_pickle=False) as data:
+            meta = json.loads(data["meta"].tobytes().decode("utf-8"))
+        checkpoint_sidecar = meta["texts"]["file"]
+        assert checkpoint_sidecar != old_sidecar
+        assert (comp._dir / checkpoint_sidecar).is_file()
+        assert (comp._dir / old_sidecar).is_file()
+
+    async with _make_app(tmp_path) as app:
+        comp = await app.component("recall", "default")
+        assert comp._text_file == checkpoint_sidecar
+        assert len(comp._rows) > 0
+        texts = [comp._row_text(index) for index in range(len(comp._rows))]
+        assert all(texts) and any("checkpoint 正文0" in text for text in texts)
+        result = await app.call("recall", query="checkpoint 正文0", limit=1, refresh=False)
+        assert result.success and "checkpoint 正文" in result.metadata["results"][0]["snippet"]
+
+        await comp.refresh()
+        refreshed_texts = [comp._row_text(index) for index in range(len(comp._rows))]
+        assert all("checkpoint 正文" in text for text in refreshed_texts)
+        assert sorted(path.name for path in comp._dir.glob("texts-*.bin")) == [comp._text_file]
 
 
 async def test_recall_file_meta_chunks_mismatch_reloads_file(tmp_path, monkeypatch):
@@ -825,7 +913,10 @@ async def test_recall_metadata_is_embedded_per_chunk_without_changing_snippets(t
         assert all(
             text.startswith("Title: Alpha metadata\nDescription: 旧描述\nTags: reme, recall\n\n") for text in embedded
         )
-        assert all("Description:" not in row["text"] and "Tags:" not in row["text"] for row in comp._rows)
+        assert all(
+            "Description:" not in comp._row_text(index) and "Tags:" not in comp._row_text(index)
+            for index in range(len(comp._rows))
+        )
 
         result = await app.call("recall", query="正文 1", limit=1)
         snippet = result.metadata["results"][0]["snippet"]
@@ -856,7 +947,10 @@ async def test_recall_same_body_with_different_metadata_does_not_share_vectors(t
         embedded = [text for batch in calls for text in batch]
         assert len(embedded) == 2
         assert len({row["eh"] for row in comp._rows}) == 2
-        assert all(row["h"] == hashlib.sha256(row["text"].encode()).hexdigest() for row in comp._rows)
+        assert all(
+            row["h"] == hashlib.sha256(comp._row_text(index).encode()).hexdigest()
+            for index, row in enumerate(comp._rows)
+        )
 
 
 async def test_recall_status_reports_counts_and_refresh_metadata(tmp_path, monkeypatch):
