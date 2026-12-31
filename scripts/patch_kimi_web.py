@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Patch Kimi Code so UserPromptSubmit hook context (ReMe recall) is shown in the web UI.
 
-Kimi Code (npm package `@moonshot-ai/kimi-code` 2.11.1) only renders
+Kimi Code (npm package `@moonshot-ai/kimi-code` 2.11.x / 2.12.0) only renders
 `model_context` items (reminders / skills / hook text) in the web UI when debug
 mode and "Show hidden context" are both enabled. This script applies three
 minimal edits so the recall block from the `UserPromptSubmit` hook is always
 visible under its user message, without debug mode and without pulling full
 debug turns into the conversation feed:
 
-  server (`dist/main.mjs`):
+  server (`dist/app.mjs` on 2.12.0+, `dist/main.mjs` on 2.11.x):
     1. `recordModelContext` stores `source === "hook"` items directly in the
        turn's regular `items` list (instead of only in `state.modelContext`),
        so ordinary turns carry the small hook item. Debug turns are unaffected
@@ -20,6 +20,11 @@ debug turns into the conversation feed:
     3. The conversation projector renders `model_context` cues whose
        `source === "hook"` even when `debugContext` is off. All other hidden
        context (reminders / skills / system prompt / tools) stays hidden.
+
+Why not UI extensions (`ui_plugins`): as of 2.12.0 they are behind the canary-only
+`ui_plugins` experimental flag and their slots (`pages`, `panels`, `sessionCards`
+in the session info rail, `toolRenderers` / thinking actions) cannot render a
+context cue inline under a user message in the chat feed.
 
 The web main chunk is patched IN PLACE (its file name does not change and no
 other file is rewritten). Every chunk in `web-dist` imports the main chunk by
@@ -36,10 +41,9 @@ from cached auxiliary chunks resolve to the same patched module. `index.html`
 is served `no-cache`, so normal refreshes work. The server patch takes effect
 after restarting `kimi web` (`systemctl restart rockdash-kimi` on this host).
 
-npm upgrades replace `dist/main.mjs` and `web-dist`; re-run this script after
-upgrading `@moonshot-ai/kimi-code`. If a future release ships UI extensions
-(`ui_plugins`) or renders hook context natively, the script reports it and
-skips patching.
+npm upgrades replace `dist/` and `web-dist`; re-run this script after
+upgrading `@moonshot-ai/kimi-code`. The script exits without writing files if
+its exact patterns no longer match (e.g. native non-debug hook rendering).
 
 Usage:
   python3 scripts/patch_kimi_web.py            # apply (idempotent)
@@ -64,7 +68,7 @@ PACKAGE_NAME = "@moonshot-ai/kimi-code"
 BACKUP_ROOT = Path.home() / ".kimi-code" / "kimi-web-patch" / "backups"
 KEEP_BACKUPS = 3
 
-# --- server patches (dist/main.mjs) -----------------------------------------
+# --- server patches (dist/app.mjs on 2.12.0+, dist/main.mjs on 2.11.x) -------
 
 SERVER_PATCHES: list[tuple[re.Pattern[str], str]] = [
     (
@@ -105,7 +109,7 @@ SERVER_MARKERS = (
 
 WEB_PATCH = re.compile(
     r'case"model_context":\{if\(([A-Za-z_$][\w$]*)\.debugContext!==!0\)break;'
-    r'(const [A-Za-z_$][\w$]*=Cvt\(([A-Za-z_$][\w$]*)\);)'
+    r'(const [A-Za-z_$][\w$]*=[A-Za-z_$][\w$]*\(([A-Za-z_$][\w$]*)\);)'
 )
 WEB_REPLACEMENT = r'case"model_context":{if(\1.debugContext!==!0&&\3.source!=="hook")break;\2'
 WEB_MARKER = '.source!=="hook")break;'
@@ -177,11 +181,11 @@ def main_chunk_files(pkg: Path) -> list[Path]:
     return hits
 
 
-def package_supports_ui_plugins(pkg: Path) -> bool:
-    try:
-        return "ui_plugins" in (pkg / "dist" / "main.mjs").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
+def server_bundle(pkg: Path) -> Path:
+    app = pkg / "dist" / "app.mjs"
+    if app.is_file() and "function recordModelContext(" in app.read_text(encoding="utf-8", errors="replace"):
+        return app
+    return pkg / "dist" / "main.mjs"
 
 
 def server_state(main: Path) -> str:
@@ -229,7 +233,8 @@ def make_backup(pkg: Path, version: str, *, main: bool, web: bool) -> Path:
     dest = BACKUP_ROOT / f"{version}-{stamp}"
     dest.mkdir(parents=True, exist_ok=False)
     if main:
-        shutil.copyfile(pkg / "dist" / "main.mjs", dest / "dist-main.mjs")
+        bundle = server_bundle(pkg)
+        shutil.copyfile(bundle, dest / f"dist-{bundle.name}")
     if web:
         shutil.copytree(pkg / "web-dist", dest / "web-dist")
     backups = backup_dirs()
@@ -262,7 +267,7 @@ def atomic_write_text(path: Path, text: str, *, check_js: bool = False) -> None:
 
 
 def apply_server_patch(pkg: Path) -> bool:
-    main = pkg / "dist" / "main.mjs"
+    main = server_bundle(pkg)
     state = server_state(main)
     if state == "patched":
         return False
@@ -275,7 +280,7 @@ def apply_server_patch(pkg: Path) -> bool:
         if n != 1:
             die(f"unexpected match count {n} while applying server patch {pattern.pattern[:60]}")
     if not all(marker in patched for marker in SERVER_MARKERS):
-        die("patched main.mjs is missing expected markers")
+        die("patched server bundle is missing expected markers")
     atomic_write_text(main, patched, check_js=True)
     return True
 
@@ -297,13 +302,7 @@ def apply_web_patch(pkg: Path) -> bool:
 
 def apply_patch(pkg: Path) -> int:
     version = read_version(pkg)
-    if package_supports_ui_plugins(pkg):
-        print(
-            "notice: this kimi-code build already supports UI extensions (ui_plugins); "
-            "prefer the plugin approach and skip this patch."
-        )
-        return 0
-    main = pkg / "dist" / "main.mjs"
+    main = server_bundle(pkg)
     chunk = find_main_chunk(pkg)
     need_server = server_state(main) != "patched"
     need_web = web_state(chunk) != "patched"
@@ -321,7 +320,7 @@ def apply_patch(pkg: Path) -> int:
     backup = make_backup(pkg, version, main=True, web=True)
     if need_server:
         apply_server_patch(pkg)
-        print("patched server: dist/main.mjs (hook model_context in ordinary turns + live hook events)")
+        print(f"patched server: dist/{main.name} (hook model_context in ordinary turns + live hook events)")
     if need_web:
         apply_web_patch(pkg)
         print(f"patched web in place: {chunk.name} (hard-refresh once to replace the cached old chunk)")
@@ -337,11 +336,15 @@ def revert(pkg: Path) -> int:
     version = read_version(pkg)
     if not backup.name.startswith(f"{version}-"):
         die(f"latest backup {backup.name} does not match package version {version}")
-    main_bak = backup / "dist-main.mjs"
     web_bak = backup / "web-dist"
-    if main_bak.is_file():
-        shutil.copyfile(main_bak, pkg / "dist" / "main.mjs")
-        print("restored dist/main.mjs")
+    restored_server = False
+    for candidate in sorted(backup.glob("dist-*.mjs")):
+        name = candidate.name.removeprefix("dist-")
+        shutil.copyfile(candidate, pkg / "dist" / name)
+        print(f"restored dist/{name}")
+        restored_server = True
+    if not restored_server:
+        die(f"backup {backup} contains no dist-*.mjs server bundle")
     if web_bak.is_dir():
         target = pkg / "web-dist"
         if target.exists():
@@ -354,16 +357,15 @@ def revert(pkg: Path) -> int:
 
 def status(pkg: Path) -> int:
     version = read_version(pkg)
-    main = pkg / "dist" / "main.mjs"
+    main = server_bundle(pkg)
     chunk = find_main_chunk(pkg)
     print(f"package:   {pkg}")
     print(f"version:   {version}")
-    print(f"server:    {server_state(main)}")
+    print(f"server:    {server_state(main)} (dist/{main.name})")
     print(f"web:       {web_state(chunk)} ({chunk.name})")
     extra_mains = [p.name for p in main_chunk_files(pkg) if p != chunk]
     if extra_mains:
         print(f"WARNING:   duplicate main chunks present: {', '.join(extra_mains)}")
-    print(f"ui plugin: {'supported' if package_supports_ui_plugins(pkg) else 'not in this build'}")
     backup = latest_backup()
     print(f"backup:    {backup if backup else 'none'}")
     return 0

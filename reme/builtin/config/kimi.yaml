@@ -17,18 +17,25 @@ components:
     auto_memory:
       settings:
         inbox:
-          min_items: 2
-          max_wait_seconds: 300
-    auto_dream:
-      settings:
-        inbox:
-          min_items: 2
-          max_wait_seconds: 900
+          min_items: 4
+          max_wait_seconds: 3600
         job_tools:
           - read_inbox
           - shell
-          - view_image
-          - python
+          - apply_patch
+          - list_frontmatter
+          - list_tags
+          - update_frontmatter
+          - search
+          - traverse
+    auto_dream:
+      settings:
+        inbox:
+          min_items: 4
+          max_wait_seconds: 3600
+        job_tools:
+          - read_inbox
+          - shell
           - apply_patch
           - list_frontmatter
           - list_tags
@@ -48,11 +55,11 @@ components:
       refs:
         file_system: default
       settings:
-        # Only index distilled notes by default; raw daily logs inflate initial NPU embedding time.
+        # Index all global and session notes; the hook queries session and global pools separately.
         source_dirs:
           - global_dir
           - session_dir
-        min_score: ${REME_RECALL_MIN_SCORE:-0.45}
+        min_score: ${REME_RECALL_MIN_SCORE:-0.55}
         base_url: ${EMBEDDING_BASE_URL:-http://127.0.0.1:8082/v1}
         api_key: ${EMBEDDING_API_KEY:-rocknpu-local}
         model: ${EMBEDDING_MODEL:-qwen3}
@@ -91,7 +98,6 @@ jobs:
             - global_dir
             - plugin_dir
             - resource_dir
-            - remefs://archive
           write_paths:
             - session_dir
             - project_dir
@@ -108,7 +114,6 @@ jobs:
             - global_dir
             - plugin_dir
             - resource_dir
-            - remefs://archive
           write_paths: []
   apply_patch:
     expose: false
@@ -141,6 +146,18 @@ jobs:
       - backend: recall_step
         refs:
           recall: default
+  status:
+    expose: true
+    description: "Read-only ReMe status: model token usage, document updates and workspace storage."
+    description_zh: "只读 ReMe 状态：模型 token 用量、文档更新和存储占用。"
+    steps:
+      - backend: reme_status_step
+  documents:
+    expose: true
+    description: "List workspace Markdown documents by directory for the detail drawer tree."
+    description_zh: "按目录列出 workspace 下的 Markdown 文档，供详情抽屉树形展示。"
+    steps:
+      - backend: reme_documents_step
 
   run_auto_project: null
   manage_project: null

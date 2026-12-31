@@ -1,11 +1,12 @@
 """An in-memory, bounded subscription for rebuildable file indexes."""
 
 import asyncio
+import re
 from abc import abstractmethod
 from functools import cached_property
 from typing import NamedTuple
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from reme_app import Application, Ref, Settings
 from reme_app.utils import finish_cleanup
@@ -28,7 +29,15 @@ from .source import (
 
 class IndexSettings(Settings):
     source_dirs: list[str] = Field(default_factory=list)
+    exclude_patterns: list[str] = Field(default_factory=list)
     pending_limit: int = Field(default=8192, gt=0, strict=True)
+
+    @field_validator("exclude_patterns")
+    @classmethod
+    def valid_exclude_patterns(cls, value):
+        for pattern in value:
+            re.compile(pattern)
+        return value
 
 
 class BaseIndex(BaseComponent):
@@ -44,6 +53,10 @@ class BaseIndex(BaseComponent):
         resolve = self.workspace_dirs.workspace_path if self.app else RemePath.parse
         roots = sorted(set(map(resolve, self.settings.source_dirs)))
         return tuple(path for path in roots if not any(path != root and path.is_within(root) for root in roots))
+
+    @cached_property
+    def exclude_regexes(self):
+        return tuple(re.compile(pattern) for pattern in self.settings.exclude_patterns)
 
     @cached_property
     def source_scope(self):
@@ -104,6 +117,7 @@ class BaseIndex(BaseComponent):
             path.name.lower().endswith(".md")
             and any(path.is_within(root) for root in self.source_dirs)
             and not any(path.is_within(excluded) for excluded in self.excluded_dirs)
+            and not any(pattern.search(str(path)) for pattern in self.exclude_regexes)
         )
 
     @abstractmethod
@@ -271,7 +285,10 @@ class RecordIndex(BaseIndex):
 
     @property
     def header(self):
-        return {"frontmatter_parser": FRONTMATTER_PARSER, "source_dirs": list(map(str, self.source_dirs))}
+        header = {"frontmatter_parser": FRONTMATTER_PARSER, "source_dirs": list(map(str, self.source_dirs))}
+        if self.settings.exclude_patterns:
+            header["exclude_patterns"] = list(self.settings.exclude_patterns)
+        return header
 
     @abstractmethod
     def make_record(self, path, blob):

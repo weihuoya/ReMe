@@ -99,6 +99,8 @@ class BM25Index(BaseKeywordIndex):
             "source_format": "file-postings",
             "frontmatter_parser": FRONTMATTER_PARSER,
         }
+        if self.settings.exclude_patterns:
+            settings["exclude_patterns"] = list(self.settings.exclude_patterns)
         self.snapshot = KeywordSnapshot(self.file_system, "bm25", self.name, settings)
         await self.load()
         await self._start_sources()

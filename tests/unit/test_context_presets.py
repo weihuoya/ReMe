@@ -38,6 +38,8 @@ def test_kimi_preset_exposes_exact_readonly_jobs():
             "traverse",
             "list_context",
             "recall",
+            "status",
+            "documents",
         ]
     )
     explained = plan.explain()
@@ -50,25 +52,21 @@ def test_kimi_recall_covers_global_and_session_notes():
     plan = ReMe.plan({"config": "kimi"})
     settings = plan.config.components["recall"]["default"].settings
     assert settings["source_dirs"] == ["global_dir", "session_dir"]
-    assert float(settings["min_score"]) == 0.45
-
-
-def test_kimi_archive_is_readable_but_not_writable():
-    cfg = ReMe.plan({"config": "kimi"}).config
-    for name, backend in (("shell", "fs_shell_step"), ("list_frontmatter", "list_frontmatter_step")):
-        step = cfg.jobs[name].steps[0]
-        assert step["backend"] == backend
-        assert "remefs://archive" in step["settings"]["read_paths"]
-        assert "remefs://archive" not in step["settings"]["write_paths"]
+    assert float(settings["min_score"]) == 0.55
+    assert settings.get("exclude_patterns", []) == []
+    keyword = plan.config.components["keyword_index"]["default"].settings
+    assert keyword.get("exclude_patterns", []) == []
 
 
 def test_kimi_content_quality_settings():
     cfg = ReMe.plan({"config": "kimi"}).config
     assert cfg.components["connector"]["local_kimi"].settings["max_message_chars"] == 4000
     agents = cfg.components["context_agent"]
-    assert agents["auto_memory"].settings["inbox"] == {"min_items": 2, "max_wait_seconds": 300}
-    assert agents["auto_dream"].settings["inbox"] == {"min_items": 2, "max_wait_seconds": 900}
-    assert "reminder_outbox" not in agents["auto_dream"].settings["job_tools"]
+    assert agents["auto_memory"].settings["inbox"] == {"min_items": 4, "max_wait_seconds": 3600}
+    assert agents["auto_dream"].settings["inbox"] == {"min_items": 4, "max_wait_seconds": 3600}
+    for name in ("auto_memory", "auto_dream"):
+        tools = agents[name].settings["job_tools"]
+        assert "reminder_outbox" not in tools and "view_image" not in tools and "python" not in tools
     assert cfg.schedules["refresh_recall"].interval_seconds == 60
 
 

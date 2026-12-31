@@ -21,3 +21,5 @@ backends:
   - steps.read_inbox
   - steps.reminder
   - steps.run
+  - steps.status
+  - steps.documents

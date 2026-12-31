@@ -25,6 +25,7 @@ from .control import AgentControl
 from .parts import PartLimit
 from .remy import RemyAgent
 from .run import ContextRun
+from .usage import record_usage
 
 _MAX_ATTEMPTS = 3
 
@@ -184,7 +185,12 @@ class ContextAgent(BaseAgent):
         injected = {"_context_agent": self.name, "_context_run_id": run.run_id}
         if run.allowed is not None:
             injected["_allowed_paths"] = run.allowed
-        return await self.agent_wrapper.reply(run.query, injected_job_kwargs=injected)
+        reply = await self.agent_wrapper.reply(run.query, injected_job_kwargs=injected)
+        try:
+            await asyncio.to_thread(record_usage, self.paths, self.name, reply.get("usage"))
+        except Exception as exc:
+            self.logger.warning(f"{self.name} usage recording failed: {exc}")
+        return reply
 
     async def _execute(self, run):
         # Share one budget across model calls and acknowledgement. Once the

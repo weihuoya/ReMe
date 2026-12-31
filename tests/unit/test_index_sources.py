@@ -652,3 +652,26 @@ async def test_coarse_local_checks_share_budget_without_rereading_writes(make_ap
             assert receipt.change_token == (await files.read_blob(B)).change_token
             await files.set_times(B, atime_ns=1_000_000_000)
             assert path.stat().st_atime_ns == 1_000_000_000
+
+
+async def test_keyword_exclude_patterns_survive_snapshot_restart(make_app, tmp_path):
+    project = tmp_path / "workspace/project"
+    (project / "daily").mkdir(parents=True)
+    (project / "keep").mkdir(parents=True)
+    (project / "daily/old.md").write_text("blueberry from old daily log\n", encoding="utf-8")
+    (project / "keep/note.md").write_text("blueberry from curated note\n", encoding="utf-8")
+
+    async with make_app(
+        components={"keyword_index": {"default": {"settings": {"exclude_patterns": [r"^remefs://project/daily/"]}}}}
+    ) as app:
+        app.scheduler = True
+        await run(app, "reconcile_indexes")
+        index = await app.component("keyword_index")
+        assert set(index.document_ids) == {"remefs://project/keep/note.md"}
+        hits = await run(app, "search", query="blueberry", context_lines=0)
+        assert hits.startswith("remefs://project/keep/note.md\n[1-1] blueberry from curated note")
+
+    async with restart(app) as reopened:
+        reopened.scheduler = True
+        await run(reopened, "reconcile_indexes")
+        assert set(reopened.loaded_component("keyword_index").document_ids) == {"remefs://project/keep/note.md"}

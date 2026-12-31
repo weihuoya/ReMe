@@ -8,13 +8,15 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import zipfile
 from bisect import bisect_right
+from datetime import datetime
 from pathlib import Path
 
 import httpx
 import numpy as np
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from reme_app import BaseComponent, BaseStep, FlowError, Ref, Settings, register
 
 from reme.plugins.file_system import CallScope, FileSystem
@@ -32,6 +34,7 @@ class RecallSettings(Settings):
     chunk_overlap: int = Field(default=150, ge=0, le=2000, strict=True)
     query_instruction: str = ""
     min_score: float = Field(default=0.0, ge=-1.0, le=1.0)
+    exclude_patterns: list[str] = Field(default_factory=list)
     batch_size: int = Field(default=16, gt=0, le=256, strict=True)
     max_files: int = Field(default=5000, gt=0, strict=True)
     max_file_bytes: int = Field(default=8 * 1024 * 1024, gt=0, strict=True)
@@ -40,6 +43,13 @@ class RecallSettings(Settings):
     embed_group_size: int = Field(default=160, gt=0, le=2000, strict=True)
     embed_max_retries: int = Field(default=2, ge=0, le=5, strict=True)
     timeout_seconds: float = Field(default=120.0, gt=0)
+
+    @field_validator("exclude_patterns")
+    @classmethod
+    def valid_exclude_patterns(cls, value):
+        for pattern in value:
+            re.compile(pattern)
+        return value
 
     @model_validator(mode="after")
     def validate_chunk_window(self):
@@ -52,6 +62,7 @@ class RecallRequest(Settings):
     query: str = ""
     limit: int = Field(default=3, gt=0, le=20, strict=True)
     refresh: bool = Field(default=False, strict=True)
+    path_prefixes: list[str] = Field(default_factory=list)
 
 
 def _digest(text: str) -> str:
@@ -182,6 +193,13 @@ class RecallComponent(BaseComponent):
         self._fingerprint = ""
         self._save_lock = threading.Lock()
         self._save_version = 0
+        self._exclude = tuple(re.compile(pattern) for pattern in self.settings.exclude_patterns)
+        self._refreshing = False
+        self._refresh_done = 0
+        self._refresh_total = 0
+        self._last_refresh_at: str | None = None
+        self._last_refresh_seconds: float | None = None
+        self._last_error: str | None = None
 
     async def _start(self):
         index_dir = self.file_system.workspace_dirs.index_dir
@@ -408,6 +426,8 @@ class RecallComponent(BaseComponent):
                         uri = str(info.path)
                         if uri in by_uri:
                             continue
+                        if any(pattern.search(uri) for pattern in self._exclude):
+                            continue
                         if info.size > self.settings.max_file_bytes:
                             skipped_large += 1
                             continue
@@ -515,11 +535,52 @@ class RecallComponent(BaseComponent):
     async def refresh(self) -> int:
         async with self._lock:
             snapshot = (self._rows, self._matrix, self._file_meta, self._vec_map)
+            started = time.monotonic()
+            self._refreshing = True
+            self._refresh_done = 0
+            self._refresh_total = 0
+            self._last_error = None
             try:
-                return await self._refresh_locked()
-            except BaseException:
+                count = await self._refresh_locked()
+                self._last_refresh_at = datetime.now().astimezone().isoformat(timespec="seconds")
+                self._last_refresh_seconds = round(time.monotonic() - started, 3)
+                return count
+            except BaseException as exc:
+                self._last_error = f"{type(exc).__name__}: {exc}"[:300]
                 self._rows, self._matrix, self._file_meta, self._vec_map = snapshot
                 raise
+            finally:
+                self._refreshing = False
+
+    def status(self) -> dict:
+        cache_updated_at = None
+        if self._dir is not None:
+            try:
+                cache_updated_at = (
+                    datetime.fromtimestamp((self._dir / "index.npz").stat().st_mtime)
+                    .astimezone()
+                    .isoformat(timespec="seconds")
+                )
+            except OSError:
+                pass
+        rows = self._rows
+        return {
+            "available": True,
+            "model": self.settings.model,
+            "base_url": self.settings.base_url,
+            "source_dirs": list(self.settings.source_dirs),
+            "min_score": self.settings.min_score,
+            "chunk_chars": self.settings.chunk_chars,
+            "indexed_chunks": len(rows),
+            "indexed_files": len({row["path"] for row in rows}),
+            "dimension": int(self._matrix.shape[1]) if self._matrix.ndim == 2 and self._matrix.shape[0] else None,
+            "refreshing": self._refreshing,
+            "progress": {"done": self._refresh_done, "total": self._refresh_total} if self._refreshing else None,
+            "last_refresh_at": self._last_refresh_at,
+            "last_refresh_seconds": self._last_refresh_seconds,
+            "last_error": self._last_error,
+            "cache_updated_at": cache_updated_at,
+        }
 
     async def _refresh_locked(self) -> int:
         desired, failed_uris, all_tokens = await self._scan_chunks()
@@ -545,6 +606,26 @@ class RecallComponent(BaseComponent):
                 seen_pending.add(eh)
                 pending.append((eh, embedded or body))
 
+        unchanged_rows = len(desired_h) == len(self._rows) and all(
+            row["path"] == item[0]
+            and row["ls"] == item[1]
+            and row["le"] == item[2]
+            and row["h"] == item[4]
+            and row["eh"] == item[5]
+            for row, item in zip(self._rows, desired_h)
+        )
+        self._refresh_total = len(desired_h)
+        if not pending and unchanged_rows:
+            old_meta = self._file_meta
+            self._sync_file_meta(all_tokens, desired_h, failed_uris)
+            self._refresh_done = self._refresh_total
+            if self._file_meta != old_meta:
+                self._save_version += 1
+                await asyncio.to_thread(self._save_cache, self._rows, self._matrix, self._file_meta, self._save_version)
+            self._vec_map = {}
+            return len(self._rows)
+
+        self._refresh_done = sum(1 for item in desired_h if item[5] in self._vec_map)
         last_saved_sig = self._state_signature()
         group_size = self.settings.embed_group_size
         for start in range(0, len(pending), group_size):
@@ -556,6 +637,7 @@ class RecallComponent(BaseComponent):
                 self._vec_map[h] = vec
             self._rows, self._matrix = self._assemble(desired_h)
             self._sync_file_meta(all_tokens, desired_h, failed_uris)
+            self._refresh_done = sum(1 for item in desired_h if item[5] in self._vec_map)
             sig = self._state_signature()
             if sig != last_saved_sig:
                 self._save_version += 1
@@ -564,11 +646,15 @@ class RecallComponent(BaseComponent):
 
         self._rows, self._matrix = self._assemble(desired_h)
         self._sync_file_meta(all_tokens, desired_h, failed_uris)
+        self._refresh_done = sum(1 for item in desired_h if item[5] in self._vec_map)
         if self._state_signature() != last_saved_sig:
             await asyncio.to_thread(self._save_cache)
+        self._vec_map = {}
         return len(self._rows)
 
-    async def search(self, query: str, limit: int, refresh: bool) -> tuple[str, list[dict]]:
+    async def search(
+        self, query: str, limit: int, refresh: bool, path_prefixes: list[str] | None = None
+    ) -> tuple[str, list[dict]]:
         q = query.strip()
         if not q:
             count = await self.refresh()
@@ -597,6 +683,16 @@ class RecallComponent(BaseComponent):
                 f"query vector dim {qvec.shape[0]} != index dim {self._matrix.shape[1]}; check model or reset cache",
             )
         scores = self._matrix @ qvec
+        prefixes = tuple(
+            p if p.startswith("remefs://") else "remefs://" + p.lstrip("/")
+            for p in (path_prefixes or [])
+            if isinstance(p, str) and p.strip()
+        )
+        if prefixes:
+            mask = np.fromiter(
+                (row["path"].startswith(prefixes) for row in self._rows), dtype=bool, count=len(self._rows)
+            )
+            scores = np.where(mask, scores, -np.inf)
         order = np.argsort(-scores)
         chosen = []
         seen_files = set()
@@ -630,6 +726,8 @@ class RecallStep(BaseStep):
     recall = Ref(RecallComponent)
 
     async def execute(self, ctx):
-        answer, results = await self.recall.search(ctx.request.query, ctx.request.limit, ctx.request.refresh)
+        answer, results = await self.recall.search(
+            ctx.request.query, ctx.request.limit, ctx.request.refresh, ctx.request.path_prefixes
+        )
         ctx.metadata["results"] = results
         return answer

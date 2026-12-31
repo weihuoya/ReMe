@@ -857,3 +857,97 @@ async def test_recall_same_body_with_different_metadata_does_not_share_vectors(t
         assert len(embedded) == 2
         assert len({row["eh"] for row in comp._rows}) == 2
         assert all(row["h"] == hashlib.sha256(row["text"].encode()).hexdigest() for row in comp._rows)
+
+
+async def test_recall_status_reports_counts_and_refresh_metadata(tmp_path, monkeypatch):
+    (tmp_path / "project/digest").mkdir(parents=True)
+    (tmp_path / "project/digest/alpha.md").write_text("# Alpha\n\nalpha 正文。\n", encoding="utf-8")
+    calls = []
+    _patch_hash_embed(monkeypatch, calls)
+    async with _make_app(tmp_path) as app:
+        comp = await app.component("recall", "default")
+        await comp.refresh()
+        status = comp.status()
+        assert status["available"] is True
+        assert status["indexed_chunks"] == len(comp._rows) > 0
+        assert status["indexed_files"] == 1
+        assert status["refreshing"] is False
+        assert status["progress"] is None
+        assert status["last_refresh_at"]
+        assert status["last_refresh_seconds"] >= 0
+        assert status["last_error"] is None
+        assert status["cache_updated_at"]
+
+
+async def test_recall_excludes_matching_paths(tmp_path, monkeypatch):
+    (tmp_path / "project/digest").mkdir(parents=True)
+    (tmp_path / "project/digest/keep.md").write_text("# Keep\n\n保留的正文。\n", encoding="utf-8")
+    (tmp_path / "project/digest/2026-10-10.md").write_text("# Day\n\n按天汇总。\n", encoding="utf-8")
+    calls = []
+    _patch_hash_embed(monkeypatch, calls)
+    from reme import ReMe
+
+    app = ReMe(
+        plugins=["file-system"],
+        workspace={"root": str(tmp_path)},
+        components={
+            "recall": {
+                "default": {
+                    "backend": "recall",
+                    "settings": {
+                        "source_dirs": ["project_dir/digest"],
+                        "exclude_patterns": [r"2026-\d{2}-\d{2}\.md$"],
+                    },
+                }
+            }
+        },
+        jobs={"recall": {"steps": [{"backend": "recall_step", "refs": {"recall": "default"}}]}},
+    )
+    async with app as running:
+        await running.call("recall", query="")
+        comp = await running.component("recall", "default")
+        paths = {row["path"] for row in comp._rows}
+        assert any(p.endswith("keep.md") for p in paths)
+        assert not any(p.endswith("2026-10-10.md") for p in paths)
+
+
+async def test_recall_path_prefixes_and_noop_refresh_reuse_matrix(tmp_path, monkeypatch):
+    (tmp_path / "project/alpha").mkdir(parents=True)
+    (tmp_path / "project/beta").mkdir(parents=True)
+    (tmp_path / "project/alpha/a.md").write_text("# Alpha\n\nalpha 发布前校验哈希。\n", encoding="utf-8")
+    (tmp_path / "project/beta/b.md").write_text("# Beta\n\nbeta 网络代理配置。\n", encoding="utf-8")
+
+    calls = []
+    _patch_hash_embed(monkeypatch, calls)
+    from reme import ReMe
+
+    app = ReMe(
+        plugins=["file-system"],
+        workspace={"root": str(tmp_path)},
+        components={"recall": {"default": {"backend": "recall", "settings": {"source_dirs": ["project_dir"]}}}},
+        jobs={"recall": {"steps": [{"backend": "recall_step", "refs": {"recall": "default"}}]}},
+    )
+    async with app:
+        assert (await app.call("recall", query="")).success
+        comp = await app.component("recall", "default")
+        matrix_before, rows_before = comp._matrix, comp._rows
+
+        def forbid_assemble(_self, _desired):
+            raise AssertionError("no-op refresh must not reassemble matrix")
+
+        monkeypatch.setattr(RecallComponent, "_assemble", forbid_assemble)
+        again = await app.call("recall", query="", refresh=True)
+        assert again.success and comp._matrix is matrix_before and comp._rows is rows_before
+
+        scoped = await app.call("recall", query="alpha", limit=5, path_prefixes=["project/alpha"], refresh=False)
+        assert scoped.success and scoped.metadata["results"]
+        assert all(row["path"].endswith("alpha/a.md") for row in scoped.metadata["results"])
+
+        scoped_uri = await app.call(
+            "recall", query="beta", limit=5, path_prefixes=["remefs://project/beta"], refresh=False
+        )
+        assert scoped_uri.success and scoped_uri.metadata["results"]
+        assert all(row["path"].endswith("beta/b.md") for row in scoped_uri.metadata["results"])
+
+        empty = await app.call("recall", query="alpha", path_prefixes=["remefs://project/missing"], refresh=False)
+        assert empty.success and empty.metadata["results"] == []

@@ -42,6 +42,41 @@
         "session_c3a5c7f8-8a4d-4aad-895b-40083167c40a",
         "session_f42241e2-2d7f-41ed-85bc-655d64f0a488"
       ]
+    },
+    {
+      "prompt": "rebase到上游最新修改，优先保留上游修改，然后应用我的修改，如果还是冲突，可以重新适配或者开发",
+      "cwd": "/storage/games-external/home/buildenv/iDroid",
+      "expected_sessions": [],
+      "expected_paths": [
+        "idroid"
+      ],
+      "forbidden_sessions": [
+        "session_108a4227",
+        "session_eb3e7eea",
+        "session_f42241e2"
+      ]
+    },
+    {
+      "prompt": "把当前仓库rebase到上游最新修改。如果有冲突，优先保证版本号最新的修改。同时当前仓库只会构建sm8550设备的部分包",
+      "cwd": "/storage/games-external/home/buildenv/rocknix",
+      "expected_sessions": [
+        "session_d887e88c"
+      ],
+      "expected_paths": [
+        "rocknix"
+      ],
+      "forbidden_sessions": [
+        "session_108a4227",
+        "session_eb3e7eea"
+      ]
+    },
+    {
+      "prompt": "当前项目依赖的 /storage/games-external/home/buildenv/zed 和 /storage/games-external/home/buildenv/gpui-component，帮我把 zed rebase 到上游最新修改",
+      "cwd": "/storage/games-external/home/buildenv/rockdash",
+      "expected_sessions": [],
+      "expected_paths": [
+        "zed"
+      ]
     }
   ]
 }
